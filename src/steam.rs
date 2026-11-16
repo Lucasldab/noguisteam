@@ -546,34 +546,9 @@ pub fn fetch_wishlist_sales(
         return Ok(vec![]);
     }
 
-    // 2. Resolve names — prefer the synced library DB to avoid the per-appid
-    //    `appdetails` storm (rate-limits at ~200/day). Wishlist items the user
-    //    doesn't own won't be in the DB; fetch those individually as a fallback.
-    let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
-    for &appid in &app_ids {
-        if let Some(name) = db.name_for(appid) {
-            names.insert(appid, name);
-        }
-    }
-    let missing: Vec<u32> = app_ids.iter().copied().filter(|id| !names.contains_key(id)).collect();
-    for appid in &missing {
-        let url = format!(
-            "https://store.steampowered.com/api/appdetails?appids={}&filters=basic",
-            appid
-        );
-        if let Ok(resp) = client.get(&url).send() {
-            if let Ok(map) = resp.json::<std::collections::HashMap<String, AppDetailsWrapper>>() {
-                if let Some(wrapper) = map.get(&appid.to_string()) {
-                    if wrapper.success {
-                        if let Some(data) = &wrapper.data {
-                            names.insert(*appid, data.name.clone());
-                        }
-                    }
-                }
-            }
-        }
-        names.entry(*appid).or_insert_with(|| format!("AppID {}", appid));
-    }
+    // 2. Resolve names: library DB, then names cached from earlier refreshes;
+    //    only appids never seen before hit `appdetails` (rate-limited ~200/day).
+    let names = resolve_names(&app_ids, db, |appid| fetch_app_name(client, appid));
 
     // 3. ITAD ID lookup
     let shop_ids: Vec<String> = app_ids.iter().map(|id| format!("app/{}", id)).collect();
@@ -675,6 +650,40 @@ pub fn fetch_wishlist_sales(
     Ok(results)
 }
 
+/// Maps each appid to a display name, calling `fetch` only for appids that are
+/// neither in the library nor in the name cache. Fetched names are cached.
+fn resolve_names(
+    app_ids: &[u32],
+    db: &Database,
+    mut fetch: impl FnMut(u32) -> Option<String>,
+) -> std::collections::HashMap<u32, String> {
+    app_ids.iter().map(|&appid| {
+        let name = db.name_for(appid)
+            .or_else(|| db.cached_app_name(appid))
+            .or_else(|| {
+                let name = fetch(appid)?;
+                let _ = db.cache_app_name(appid, &name);
+                Some(name)
+            })
+            .unwrap_or_else(|| format!("AppID {}", appid));
+        (appid, name)
+    }).collect()
+}
+
+fn fetch_app_name(client: &reqwest::blocking::Client, appid: u32) -> Option<String> {
+    let url = format!(
+        "https://store.steampowered.com/api/appdetails?appids={}&filters=basic",
+        appid
+    );
+    let mut map = client.get(&url).send().ok()?
+        .json::<std::collections::HashMap<String, AppDetailsWrapper>>().ok()?;
+    let wrapper = map.remove(&appid.to_string())?;
+    if !wrapper.success {
+        return None;
+    }
+    wrapper.data.map(|d| d.name)
+}
+
 fn classify_deal(
     current:      f64,
     store_low:    Option<f64>,
@@ -743,6 +752,32 @@ mod tests {
         let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"570\"\n\t\"SizeOnDisk\"\t\t\"123456789\"\n}\n";
         assert_eq!(parse_acf_size(acf), Some(123_456_789));
         assert_eq!(parse_acf_size("\"AppState\"\n{\n}\n"), None);
+    }
+
+    #[test]
+    fn wishlist_names_are_fetched_once_then_cached() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        db.conn().execute(
+            "INSERT INTO games (appid, name, playtime_forever, last_played, installed) VALUES (10, 'Owned', 0, 0, 0)",
+            [],
+        ).unwrap();
+
+        let mut fetched = Vec::new();
+        let names = resolve_names(&[10, 20, 30], &db, |id| {
+            fetched.push(id);
+            (id == 20).then(|| "Wished".to_string())
+        });
+        assert_eq!(fetched, [20, 30]);
+        assert_eq!(names[&10], "Owned");
+        assert_eq!(names[&20], "Wished");
+        assert_eq!(names[&30], "AppID 30");
+
+        // Next refresh: 20 comes from the cache; only the unresolved 30 and the
+        // genuinely new 40 are looked up.
+        let mut fetched = Vec::new();
+        let names = resolve_names(&[10, 20, 30, 40], &db, |id| { fetched.push(id); None });
+        assert_eq!(fetched, [30, 40]);
+        assert_eq!(names[&20], "Wished");
     }
 
     #[test]

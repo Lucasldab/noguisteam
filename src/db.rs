@@ -56,6 +56,14 @@ impl Database {
                     fetched_at INTEGER NOT NULL
                 );
             "),
+            // v3 — names resolved via the store `appdetails` endpoint, so
+            //      wishlist refreshes only look up appids never seen before
+            ("v3", "
+                CREATE TABLE IF NOT EXISTS app_names (
+                    appid INTEGER PRIMARY KEY,
+                    name  TEXT NOT NULL
+                );
+            "),
         ];
 
         for (i, (_label, sql)) in steps.iter().enumerate() {
@@ -80,6 +88,24 @@ impl Database {
             params![app_id],
             |r| r.get::<_, String>(0),
         ).ok()
+    }
+
+    /// Name previously resolved through the store API for a non-library app.
+    pub fn cached_app_name(&self, app_id: u32) -> Option<String> {
+        self.conn.query_row(
+            "SELECT name FROM app_names WHERE appid = ?1",
+            params![app_id],
+            |r| r.get::<_, String>(0),
+        ).ok()
+    }
+
+    /// Remember a store-resolved name so later refreshes skip the lookup.
+    pub fn cache_app_name(&self, app_id: u32, name: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO app_names (appid, name) VALUES (?1, ?2)",
+            params![app_id, name],
+        )?;
+        Ok(())
     }
 
     /// Persist the latest wishlist entries with a fetch timestamp.
