@@ -1,4 +1,4 @@
-// image.rs — Cover art: download/cache plus in-layout rendering via ratatui-image
+// cover.rs — Cover art: download/cache plus in-layout rendering via ratatui-image
 //
 // ratatui-image picks the best protocol the terminal supports (kitty, sixel,
 // iTerm2, or unicode half-blocks) and handles tmux passthrough, so the cover

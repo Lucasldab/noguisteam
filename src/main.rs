@@ -161,7 +161,7 @@ fn run(
         let label = if mins < 60 { format!("{}m", mins) } else { format!("{}h", mins / 60) };
         app.set_status(format!("Wishlist cached ({} ago — press R to refresh).", label));
 
-        if age > WISHLIST_TTL_SECS && config.itad_key.is_some() && !app.wishlist_loading {
+        if age > WISHLIST_TTL_SECS && config.itad_key.is_some() {
             app.wishlist_loading = true;
             let cfg    = config.clone();
             let tx     = wishlist_tx.clone();
@@ -181,7 +181,7 @@ fn run(
     }
 
     // ── Optional auto-sync at startup (AUTO_SYNC=1 in .env) ──
-    if config.auto_sync && !app.sync_loading {
+    if config.auto_sync {
         app.sync_loading = true;
         app.set_status("Auto-syncing library…");
         let db_p   = db_path.to_path_buf();
@@ -377,7 +377,7 @@ fn handle_library(
 
             let db_p      = db_path.to_path_buf();
             let cfg_clone = config.clone();
-            let tx        = sync_tx.clone();
+            let tx        = sync_tx;
             let client    = http.clone();
             thread::spawn(move || {
                 let result = steam::sync_library_to(&client, &cfg_clone, &db_p)
@@ -459,7 +459,7 @@ fn handle_wishlist(
             app.set_status("Fetching wishlist… (you can switch tabs)".to_string());
 
             let cfg      = config.clone();
-            let tx       = wishlist_tx.clone();
+            let tx       = wishlist_tx;
             let client   = http.clone();
             let db_p     = db_path.to_path_buf();
             thread::spawn(move || {

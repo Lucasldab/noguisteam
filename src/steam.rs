@@ -245,8 +245,8 @@ struct SteamGame {
     rtime_last_played: u64,
 }
 
-/// Preferred version — takes the DB path directly. Caller supplies the HTTP
-/// client so a single connection pool is shared across the app.
+/// Caller supplies the HTTP client so a single connection pool is shared
+/// across the app.
 pub fn sync_library_to(client: &reqwest::blocking::Client, config: &SteamConfig, db_path: &Path) -> Result<usize> {
     let resp: OwnedGamesResponse = client
         .get("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/")
@@ -301,13 +301,10 @@ pub fn sync_library_to(client: &reqwest::blocking::Client, config: &SteamConfig,
     }
 
     // Clear stale installed flags
-    let stale_ids: Vec<u32> = {
-        let mut stmt = conn.prepare("SELECT appid FROM games WHERE installed=1")?;
-        let ids: Vec<u32> = stmt.query_map([], |r| r.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
-        ids
-    };
+    let stale_ids: Vec<u32> = conn.prepare("SELECT appid FROM games WHERE installed=1")?
+        .query_map([], |r| r.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
 
     for appid in stale_ids {
         let manifest = config.steamlib.join(format!("appmanifest_{}.acf", appid));
@@ -385,7 +382,6 @@ pub fn fetch_wishlist_sales(
     let itad_key = config.itad_key.as_ref()
         .ok_or_else(|| anyhow!("ITAD_KEY not set in .env"))?;
 
-    // 1. Fetch wishlist
     let wl: WishlistResponse = client
         .get("https://api.steampowered.com/IWishlistService/GetWishlist/v1")
         .query(&[("key", &config.api_key), ("steamid", &config.steam_id)])
@@ -397,11 +393,10 @@ pub fn fetch_wishlist_sales(
         return Ok(vec![]);
     }
 
-    // 2. Resolve names: library DB, then names cached from earlier refreshes;
-    //    only appids never seen before hit `appdetails` (rate-limited ~200/day).
+    // Resolve names: library DB, then names cached from earlier refreshes;
+    // only appids never seen before hit `appdetails` (rate-limited ~200/day).
     let names = resolve_names(&app_ids, db, |appid| fetch_app_name(client, appid));
 
-    // 3. ITAD ID lookup
     let shop_ids: Vec<String> = app_ids.iter().map(|id| format!("app/{}", id)).collect();
     let itad_lookup_resp = client
         .post(format!("https://api.isthereanydeal.com/lookup/id/shop/{}/v1", ITAD_STEAM_SHOP_ID))
@@ -431,7 +426,7 @@ pub fn fetch_wishlist_sales(
 
     let itad_ids: Vec<String> = steam_to_itad.values().cloned().collect();
 
-    // 4. Fetch prices — ITAD limit is 200 IDs per request, so chunk
+    // ITAD takes at most 200 IDs per request
     const ITAD_CHUNK: usize = 200;
     let mut price_items: Vec<ItadPriceItem> = Vec::new();
 
@@ -454,16 +449,10 @@ pub fn fetch_wishlist_sales(
         price_items.append(&mut chunk_items);
     }
 
-    // 5. Assemble results
     let mut results = Vec::new();
     for item in price_items {
-        if item.deals.is_empty() {
-            continue;
-        }
-
-        let best = item.deals.iter()
-            .min_by(|a, b| a.price.amount.total_cmp(&b.price.amount))
-            .ok_or_else(|| anyhow!("No deals found for game despite non-empty check"))?;
+        let Some(best) = item.deals.iter()
+            .min_by(|a, b| a.price.amount.total_cmp(&b.price.amount)) else { continue };
 
         let historical_low = item.history_low.as_ref()
             .and_then(|h| h.all.as_ref())
