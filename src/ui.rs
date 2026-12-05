@@ -460,7 +460,11 @@ fn draw_stat_charts(f: &mut Frame, app: &App, area: Rect) {
     top.truncate(10);
 
     let bar_data: Vec<Bar> = top.iter().map(|g| {
-        let label = if g.name.len() > 14 { format!("{}…", &g.name[..13]) } else { g.name.clone() };
+        let label = if g.name.chars().count() > 14 {
+            format!("{}…", g.name.chars().take(13).collect::<String>())
+        } else {
+            g.name.clone()
+        };
         Bar::default()
             .value(g.playtime_mins as u64 / 60)
             .label(Line::from(label))
