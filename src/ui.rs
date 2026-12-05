@@ -282,7 +282,6 @@ fn draw_game_detail(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: 
         .constraints([Constraint::Length(11), Constraint::Min(0)])
         .split(area);
 
-    // Draw the block border so the image has a visual container
     let cover_block = Block::default().borders(Borders::ALL).border_style(Style::default().fg(border())).title(" Cover ").style(Style::default().fg(dim()));
     let cover_area  = cover_block.inner(chunks[0]);
     f.render_widget(cover_block, chunks[0]);
@@ -405,7 +404,7 @@ fn draw_wishlist(f: &mut Frame, app: &App, area: Rect) {
     .highlight_symbol("▶ ");
 
     let mut state = ratatui::widgets::TableState::default();
-    state.select(if app.wishlist.is_empty() { None } else { Some(app.wishlist_sel) });
+    state.select(Some(app.wishlist_sel));
     f.render_stateful_widget(table, area, &mut state);
 }
 
@@ -585,7 +584,7 @@ fn draw_install_popup(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(
         Paragraph::new(display)
             .wrap(Wrap { trim: true })
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(border())).title(title)
+            .block(Block::default().borders(Borders::ALL).title(title)
                 .border_style(Style::default().fg(border_color))),
         popup,
     );
