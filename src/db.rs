@@ -23,7 +23,6 @@ pub struct Database {
     conn: Connection,
 }
 
-#[allow(dead_code)]
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -166,72 +165,5 @@ impl Database {
             params![installed as u8, app_id],
         )?;
         Ok(())
-    }
-
-    // ── Stats ────────────────────────────────
-
-    pub fn total_games(&self) -> Result<u32> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM games", [], |r| r.get(0)
-        )?)
-    }
-
-    pub fn total_installed(&self) -> Result<u32> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM games WHERE installed=1", [], |r| r.get(0)
-        )?)
-    }
-
-    pub fn total_playtime_mins(&self) -> Result<u64> {
-        Ok(self.conn.query_row(
-            "SELECT COALESCE(SUM(playtime_forever),0) FROM games", [], |r| r.get(0)
-        )?)
-    }
-
-    pub fn top_played(&self, limit: u32) -> Result<Vec<Game>> {
-        let mut stmt = self.conn.prepare("
-            SELECT appid, name, playtime_forever, last_played, installed
-            FROM games
-            ORDER BY playtime_forever DESC
-            LIMIT ?1
-        ")?;
-
-        let games = stmt.query_map(params![limit], |row| {
-            Ok(Game {
-                app_id:        row.get::<_, u32>(0)?,
-                name:          row.get::<_, String>(1)?,
-                playtime_mins: row.get::<_, u32>(2)?,
-                last_played:   row.get::<_, u64>(3)?,
-                installed:     row.get::<_, bool>(4)?,
-            })
-        })?
-        .filter_map(|r| r.ok())
-        .collect();
-
-        Ok(games)
-    }
-
-    pub fn recently_played(&self, limit: u32) -> Result<Vec<Game>> {
-        let mut stmt = self.conn.prepare("
-            SELECT appid, name, playtime_forever, last_played, installed
-            FROM games
-            WHERE last_played > 0
-            ORDER BY last_played DESC
-            LIMIT ?1
-        ")?;
-
-        let games = stmt.query_map(params![limit], |row| {
-            Ok(Game {
-                app_id:        row.get::<_, u32>(0)?,
-                name:          row.get::<_, String>(1)?,
-                playtime_mins: row.get::<_, u32>(2)?,
-                last_played:   row.get::<_, u64>(3)?,
-                installed:     row.get::<_, bool>(4)?,
-            })
-        })?
-        .filter_map(|r| r.ok())
-        .collect();
-
-        Ok(games)
     }
 }
