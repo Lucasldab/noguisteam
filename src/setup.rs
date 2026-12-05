@@ -1,6 +1,6 @@
 // setup.rs — where noguisteam keeps its files, first-run setup, Steam login.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// File locations for one run.
@@ -164,18 +164,10 @@ fn parse_loginusers(text: &str) -> Option<(String, String)> {
 /// `noguisteam login`: run steamcmd interactively once so it caches the
 /// session. steamcmd asks for the password and Steam Guard code itself, so
 /// the password is never stored or passed on a command line.
-pub fn login(steamcmd: &Path, home: &crate::steamcmd::CmdHome, username: &str) -> Result<()> {
+pub fn login(steamcmd: &crate::steamcmd::Steamcmd, username: &str) -> Result<()> {
     println!("Logging in to steamcmd as {username}. It will ask for your password and Steam Guard code;");
     println!("after this, installs and uninstalls use the cached login.\n");
-    let status = home.command(steamcmd)
-        .args(["+login", username, "+quit"])
-        .status()
-        .with_context(|| format!("could not run {} — is steamcmd installed?", steamcmd.display()))?;
-    // The login kicked the Steam client off; bring it back either way.
-    crate::steam::restart_steam_if_running(&|line| println!("{line}"));
-    if !status.success() {
-        bail!("steamcmd exited with {status}");
-    }
+    steamcmd.run(crate::steamcmd::Op::Login, None, crate::steamcmd::Output::Terminal)?;
     println!("\nDone. Start noguisteam to install games.");
     Ok(())
 }

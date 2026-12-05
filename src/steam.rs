@@ -1,13 +1,11 @@
 // steam.rs — steamcmd subprocess, library sync, wishlist API
 
-use crate::app::{InstallMsg, WishlistEntry};
+use crate::app::WishlistEntry;
 use crate::db::Database;
-use crate::steamcmd::CmdHome;
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::Sender;
 
 // ─────────────────────────────────────────────
 // Config (from .env)
@@ -67,17 +65,6 @@ pub fn client_steamapps() -> PathBuf {
     PathBuf::from(format!("{home}/.steam/steam/steamapps"))
 }
 
-/// steamcmd's own directory, laid out and ready to run. Shares the steamcmd
-/// binary the AUR wrapper already installed, if any, instead of a second copy.
-pub fn cmd_home(steamcmd_home: &Path, steamlib: &Path) -> Result<CmdHome> {
-    let home = CmdHome::new(steamcmd_home.to_path_buf());
-    let shared = std::env::var("HOME").ok()
-        .map(|h| PathBuf::from(h).join(".steam/steamcmd"))
-        .filter(|p| p.is_dir());
-    home.prepare(steamlib, shared.as_deref())?;
-    Ok(home)
-}
-
 /// What `noguisteam login` needs: the steamcmd binary and the login name
 /// (STEAM_USERNAME, else the local Steam client's account). No API key.
 pub fn login_target(settings: &Path) -> Result<(PathBuf, String)> {
@@ -89,24 +76,6 @@ pub fn login_target(settings: &Path) -> Result<(PathBuf, String)> {
             settings.display()
         ))?;
     Ok((PathBuf::from(var("STEAMCMD").unwrap_or_else(|| "steamcmd".into())), username))
-}
-
-/// steamcmd `+login` arguments: the user name only, so steamcmd uses the
-/// session cached by `noguisteam login`. stdin is closed, so a missing cache
-/// fails instead of hanging on a password prompt.
-fn login_args(config: &SteamConfig) -> Vec<String> {
-    vec!["+login".to_string(), config.username.clone()]
-}
-
-/// Shown when steamcmd fails: the usual cause is no cached login yet.
-const LOGIN_HINT: &str = "if steamcmd needs to log in, run `noguisteam login` in a terminal once";
-
-/// Error for a steamcmd that could not be started.
-fn launch_error(config: &SteamConfig) -> String {
-    format!(
-        "could not run {} — install steamcmd (Arch: AUR `steamcmd`) or set STEAMCMD",
-        config.steamcmd.display()
-    )
 }
 
 /// Bytes free on the filesystem holding `path`. Uses `df -B1` to avoid pulling
@@ -183,33 +152,6 @@ pub fn human_bytes(n: u64) -> String {
 // Install / Uninstall
 // ─────────────────────────────────────────────
 
-/// Strip ANSI escape sequences and progress-bar carriage returns from a line
-/// of steamcmd output. Steamcmd uses `\r` to redraw progress in place, so a
-/// single `\n`-terminated line can carry many overwritten frames plus CSI
-/// codes; rendering that raw produces visible garbage in the popup.
-fn sanitize_line(input: &str) -> String {
-    let frame = input.rsplit('\r').next().unwrap_or(input);
-
-    let mut out = String::with_capacity(frame.len());
-    let mut chars = frame.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => {
-                // Drop ANSI CSI sequence: ESC [ ... <final byte 0x40..=0x7E>.
-                if chars.next() == Some('[') {
-                    for b in chars.by_ref() {
-                        if matches!(b, '\x40'..='\x7e') { break; }
-                    }
-                }
-            }
-            '\t' => out.push(' '),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out.trim().to_string()
-}
-
 /// Settings people start Steam with from a shell alias or function (UI
 /// scaling). A relaunch without them comes back looking different.
 const CLIENT_ENV: &[&str] = &["STEAM_FORCE_DESKTOPUI_SCALING"];
@@ -281,97 +223,6 @@ pub fn restart_steam_if_running(say: &dyn Fn(&str)) {
         .spawn();
 }
 
-/// Runs a steamcmd command with stdin closed, sending each cleaned stdout line
-/// to `tx` as it arrives, and returns its exit status.
-fn run_streaming(mut cmd: Command, tx: &Sender<InstallMsg>) -> std::io::Result<std::process::ExitStatus> {
-    use std::io::{BufRead, BufReader};
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .spawn()?;
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let cleaned = sanitize_line(&line);
-            if !cleaned.is_empty() {
-                let _ = tx.send(InstallMsg::Line(cleaned));
-            }
-        }
-    }
-    child.wait()
-}
-
-/// Sends `line` to the install popup.
-fn popup(tx: &Sender<InstallMsg>) -> impl Fn(&str) + '_ {
-    move |line| { let _ = tx.send(InstallMsg::Line(line.to_string())); }
-}
-
-/// Runs steamcmd for install, sending each line of output to `tx` as it arrives.
-/// Uses the cached login; Steam Guard may still ask for confirmation in the
-/// mobile app (steamcmd waits for it).
-pub fn install_game(
-    app_id: u32,
-    config: &SteamConfig,
-    db: &Database,
-    tx: Sender<InstallMsg>,
-) -> Result<()> {
-    let home = cmd_home(&config.steamcmd_home, &config.steamlib)?;
-    let result = install_with(&home, app_id, config, db, &tx);
-    restart_steam_if_running(&popup(&tx));
-    result
-}
-
-fn install_with(home: &CmdHome, app_id: u32, config: &SteamConfig, db: &Database, tx: &Sender<InstallMsg>) -> Result<()> {
-    let mut args = login_args(config);
-    args.extend(["+app_update".into(), app_id.to_string(), "validate".into(), "+quit".into()]);
-
-    let mut cmd = home.command(&config.steamcmd);
-    cmd.args(&args);
-    let status = run_streaming(cmd, tx).with_context(|| launch_error(config))?;
-    if !status.success() {
-        return Err(anyhow!("steamcmd exited with {status} — {LOGIN_HINT}"));
-    }
-
-    // steamcmd wrote the manifest in its own directory; the client needs it in the library.
-    if !home.adopt_manifest(app_id, &config.steamlib)? {
-        return Err(anyhow!("Manifest not found after install — Steam may not have recognized the game."));
-    }
-    db.mark_installed(app_id, true)?;
-    Ok(())
-}
-
-pub fn uninstall_game(app_id: u32, config: &SteamConfig, db: &Database, tx: &Sender<InstallMsg>) -> Result<()> {
-    let home = cmd_home(&config.steamcmd_home, &config.steamlib)?;
-    home.lend_manifest(app_id, &config.steamlib)?;
-    let result = uninstall_with(&home, app_id, config, db, tx);
-    // steamcmd runs from its own folder, so the client isn't told about the
-    // removal either; the restart makes it drop the game.
-    restart_steam_if_running(&popup(tx));
-    result
-}
-
-fn uninstall_with(home: &CmdHome, app_id: u32, config: &SteamConfig, db: &Database, tx: &Sender<InstallMsg>) -> Result<()> {
-    let mut args = login_args(config);
-    args.extend(["+app_uninstall".into(), app_id.to_string(), "+quit".into()]);
-
-    let mut cmd = home.command(&config.steamcmd);
-    cmd.args(&args);
-    let status = run_streaming(cmd, tx).with_context(|| launch_error(config))?;
-
-    if !status.success() {
-        return Err(anyhow!("steamcmd app_uninstall exited with {status} — {LOGIN_HINT}"));
-    }
-
-    // steamcmd removed the files and its own copy of the manifest; the
-    // library's copy is what the client reads.
-    let manifest = config.steamlib.join(format!("appmanifest_{}.acf", app_id));
-    if manifest.exists() {
-        std::fs::remove_file(&manifest)?;
-    }
-
-    db.mark_installed(app_id, false)?;
-    Ok(())
-}
 
 // ─────────────────────────────────────────────
 // Library sync (replaces sync.py)
@@ -706,45 +557,11 @@ fn classify_deal(
 mod tests {
     use super::*;
 
-    fn config() -> SteamConfig {
-        SteamConfig {
-            api_key: "k".into(), steam_id: "1".into(), username: "me".into(),
-            itad_key: None, country: "US".into(), steamcmd: "steamcmd".into(),
-            steamlib: PathBuf::from("/nonexistent"), steamcmd_home: PathBuf::from("/nonexistent"),
-            auto_sync: false,
-        }
-    }
-
     #[test]
     fn relaunch_keeps_only_the_listed_client_settings() {
         let environ = b"HOME=/home/u\0STEAM_FORCE_DESKTOPUI_SCALING=1.5\0STEAM_RUNTIME=1\0TOKEN=x=y\0";
         assert_eq!(client_env(environ), [("STEAM_FORCE_DESKTOPUI_SCALING".to_string(), "1.5".to_string())]);
         assert!(client_env(b"").is_empty());
-    }
-
-    #[test]
-    fn steamcmd_output_is_streamed_and_the_status_returned() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut c = Command::new("sh");
-        c.args(["-c", "echo 'Removing app'; echo; printf 'ERROR! no manifest\\r\\n'; exit 3"]);
-        let status = run_streaming(c, &tx).unwrap();
-        assert_eq!(status.code(), Some(3));
-        let lines: Vec<String> = rx.try_iter().map(|m| match m {
-            InstallMsg::Line(l) => l,
-            other => panic!("unexpected {other:?}"),
-        }).collect();
-        assert_eq!(lines, ["Removing app", "ERROR! no manifest"]);
-    }
-
-    #[test]
-    fn login_never_passes_a_password() {
-        assert_eq!(login_args(&config()), ["+login", "me"]);
-    }
-
-    #[test]
-    fn sanitize_keeps_last_progress_frame_without_escapes() {
-        let raw = " Update state (0x61) downloading, progress: 1.00\r\x1b[0m Update state (0x61) downloading, progress: 42.17\t(1 / 2)";
-        assert_eq!(sanitize_line(raw), "Update state (0x61) downloading, progress: 42.17 (1 / 2)");
     }
 
     #[test]

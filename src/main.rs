@@ -15,6 +15,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use db::Database;
+use steamcmd::Op;
 use cover::ImageRenderer;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
@@ -59,9 +60,10 @@ fn main() -> anyhow::Result<()> {
     match cmd.as_deref() {
         None => {}
         Some("login") => {
-            let (steamcmd, username) = steam::login_target(&paths.env_file)?;
-            let home = steam::cmd_home(&paths.steamcmd_home, &steam::client_steamapps())?;
-            return setup::login(&steamcmd, &home, &username);
+            let (binary, username) = steam::login_target(&paths.env_file)?;
+            let cmd = steamcmd::Steamcmd::new(binary, username.clone(),
+                                              steam::client_steamapps(), paths.steamcmd_home.clone());
+            return setup::login(&cmd, &username);
         }
         Some(other) => anyhow::bail!("unknown command `{other}`\n\n{USAGE}"),
     }
@@ -316,12 +318,7 @@ fn handle_library(
                     app.set_status(format!("{} is already installed.", game.name));
                     return;
                 }
-                let app_id     = game.app_id;
-                let tx         = install_tx.clone();
-                let db_p       = db_path.to_path_buf();
-                let cfg_clone  = config.clone();
-                let name       = game.name.clone();
-
+                let app_id = game.app_id;
                 let mut startup = vec![format!("Starting install for {}…", game.name)];
                 if let Some(free) = steam::free_bytes_for(&config.steamlib) {
                     let median = steam::installed_median_size(&config.steamlib);
@@ -340,16 +337,8 @@ fn handle_library(
                     output: startup,
                 };
 
-                thread::spawn(move || {
-                    let db2 = match Database::open(&db_p) {
-                        Ok(d)  => d,
-                        Err(e) => { let _ = tx.send(InstallMsg::Finished(Err(format!("failed to open DB: {e}")))); return; }
-                    };
-                    let result = steam::install_game(app_id, &cfg_clone, &db2, tx.clone())
-                        .map(|_| format!("{name} installed."))
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(InstallMsg::Finished(result));
-                });
+                steamcmd::Steamcmd::from_config(config)
+                    .spawn(Op::Install(app_id), game.name, db_path.to_path_buf(), install_tx.clone());
             }
         }
         KeyCode::Char('u') | KeyCode::Char('U') => {
@@ -358,27 +347,13 @@ fn handle_library(
                     app.set_status(format!("{} is not installed.", game.name));
                     return;
                 }
-                let app_id    = game.app_id;
-                let db_p      = db_path.to_path_buf();
-                let name      = game.name.clone();
-                let tx        = install_tx.clone();
-                let cfg_clone = config.clone();
-
+                let app_id = game.app_id;
                 app.install_state = InstallState::Running {
                     app_id,
-                    output: vec![format!("Uninstalling {} via steamcmd…", name)],
+                    output: vec![format!("Uninstalling {} via steamcmd…", game.name)],
                 };
-
-                thread::spawn(move || {
-                    let db2 = match Database::open(&db_p) {
-                        Ok(d)  => d,
-                        Err(e) => { let _ = tx.send(InstallMsg::Finished(Err(format!("failed to open DB: {e}")))); return; }
-                    };
-                    match steam::uninstall_game(app_id, &cfg_clone, &db2, &tx) {
-                        Ok(_)  => { let _ = tx.send(InstallMsg::Finished(Ok(format!("{name} uninstalled.")))); }
-                        Err(e) => { let _ = tx.send(InstallMsg::Finished(Err(e.to_string()))); }
-                    }
-                });
+                steamcmd::Steamcmd::from_config(config)
+                    .spawn(Op::Uninstall(app_id), game.name, db_path.to_path_buf(), install_tx.clone());
             }
         }
         KeyCode::Char('p') | KeyCode::Char('P') => {

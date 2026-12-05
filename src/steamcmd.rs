@@ -1,10 +1,19 @@
-// steamcmd.rs — steamcmd's own Steam directory.
+// steamcmd.rs — every steamcmd run, and steamcmd's own Steam directory.
 //
-// steamcmd and the Steam client used to share ~/.steam/steam. The client
-// rewrites config/config.vdf when it starts and drops steamcmd's cached login,
-// so every Steam session logged noguisteam out. steamcmd now runs with HOME
-// pointing here; only the library's game folder (`steamapps/common`) is
-// shared, and app manifests are copied across so the client sees installs.
+// Every steamcmd run follows one rule, kept here so callers can't miss it:
+//   1. it uses its own HOME (`CmdHome`), never the Steam client's folder;
+//   2. its output reaches the user as it arrives (the install popup, or the
+//      terminal for the interactive `noguisteam login`);
+//   3. the Steam client is restarted afterwards, whatever the outcome:
+//      steamcmd logging in kicks the client off, and the client only notices
+//      installed or removed games when it re-scans the library.
+// Callers pick an `Op` and an `Output`; `Steamcmd::run` does the rest.
+//
+// Why its own HOME: steamcmd and the Steam client used to share
+// ~/.steam/steam. The client rewrites config/config.vdf when it starts and
+// drops steamcmd's cached login, so every Steam session logged noguisteam
+// out. Only the library's game folder (`steamapps/common`) is shared, and
+// app manifests are copied across so the client sees installs.
 //
 // Layout (what the AUR steamcmd wrapper expects under $HOME):
 //   <home>/.steam/root, steam   -> <home>/.steam
@@ -13,9 +22,13 @@
 // The library's own steamapps/ is not linked: steamcmd writes its own
 // libraryfolders.vdf there, which would replace the client's.
 
-use anyhow::{Context, Result};
+use crate::app::InstallMsg;
+use crate::db::Database;
+use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 pub struct CmdHome {
     /// Given to steamcmd as HOME.
@@ -32,7 +45,9 @@ impl CmdHome {
     }
 
     fn manifest(&self, app_id: u32) -> PathBuf {
-        self.root().join("steamapps").join(format!("appmanifest_{app_id}.acf"))
+        self.root()
+            .join("steamapps")
+            .join(format!("appmanifest_{app_id}.acf"))
     }
 
     /// Creates or repairs the layout; cheap enough to run before every steamcmd call.
@@ -94,10 +109,259 @@ fn link(target: &Path, at: &Path) -> Result<()> {
         }
         std::fs::remove_file(at)?;
     } else if at.exists() {
-        anyhow::bail!("{} exists and is not a link to {}", at.display(), target.display());
+        anyhow::bail!(
+            "{} exists and is not a link to {}",
+            at.display(),
+            target.display()
+        );
     }
     std::os::unix::fs::symlink(target, at)
         .with_context(|| format!("could not link {} to {}", at.display(), target.display()))
+}
+
+/// One steamcmd operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Install(u32),
+    Uninstall(u32),
+    /// Interactive login that caches the session (`noguisteam login`).
+    Login,
+}
+
+/// Where steamcmd's output goes.
+pub enum Output<'a> {
+    /// Cleaned lines to the install popup; stdin closed, so a missing cached
+    /// login fails instead of hanging on a password prompt.
+    Popup(&'a Sender<InstallMsg>),
+    /// The terminal, stdin included (steamcmd asks for password + Steam Guard).
+    Terminal,
+}
+
+/// Restarts the Steam client, reporting progress through the callback.
+pub type Restart = Arc<dyn Fn(&dyn Fn(&str)) + Send + Sync>;
+
+/// Shown when steamcmd fails: the usual cause is no cached login yet.
+const LOGIN_HINT: &str = "if steamcmd needs to log in, run `noguisteam login` in a terminal once";
+
+/// Runs steamcmd operations for one account and library.
+#[derive(Clone)]
+pub struct Steamcmd {
+    binary: PathBuf,
+    username: String,
+    /// The Steam client's library (`.../steamapps`).
+    steamlib: PathBuf,
+    /// steamcmd's own HOME.
+    home: PathBuf,
+    /// An already installed steamcmd to share instead of a second copy.
+    shared_binary: Option<PathBuf>,
+    restart: Restart,
+}
+
+impl Steamcmd {
+    /// The real thing: restarts the running Steam client after each run and
+    /// shares the AUR wrapper's ~/.steam/steamcmd if there is one.
+    pub fn new(binary: PathBuf, username: String, steamlib: PathBuf, home: PathBuf) -> Self {
+        let shared_binary = std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".steam/steamcmd"))
+            .filter(|p| p.is_dir());
+        Self {
+            binary,
+            username,
+            steamlib,
+            home,
+            shared_binary,
+            restart: Arc::new(|say: &dyn Fn(&str)| crate::steam::restart_steam_if_running(say)),
+        }
+    }
+
+    pub fn from_config(config: &crate::steam::SteamConfig) -> Self {
+        Self::new(
+            config.steamcmd.clone(),
+            config.username.clone(),
+            config.steamlib.clone(),
+            config.steamcmd_home.clone(),
+        )
+    }
+
+    /// Replaces the client restart (tests use a fake; nothing else should).
+    #[cfg(test)]
+    fn with_restart(mut self, restart: Restart, shared_binary: Option<PathBuf>) -> Self {
+        self.restart = restart;
+        self.shared_binary = shared_binary;
+        self
+    }
+
+    /// Runs `op`. Updates `db` for installs and uninstalls when given. The
+    /// client restart happens once steamcmd was started, even when it failed.
+    pub fn run(&self, op: Op, db: Option<&Database>, out: Output) -> Result<()> {
+        let home = CmdHome::new(self.home.clone());
+        home.prepare(&self.steamlib, self.shared_binary.as_deref())?;
+        if let Op::Uninstall(app_id) = op {
+            // steamcmd only uninstalls apps it has a manifest for; the client
+            // may have installed the game.
+            home.lend_manifest(app_id, &self.steamlib)?;
+        }
+
+        let mut cmd = home.command(&self.binary);
+        cmd.args(["+login", &self.username]);
+        match op {
+            Op::Install(id) => cmd.args(["+app_update", &id.to_string(), "validate", "+quit"]),
+            Op::Uninstall(id) => cmd.args(["+app_uninstall", &id.to_string(), "+quit"]),
+            Op::Login => cmd.arg("+quit"),
+        };
+
+        let status = match &out {
+            Output::Popup(tx) => run_streaming(cmd, tx),
+            Output::Terminal => cmd.status(),
+        };
+        let result = status
+            .with_context(|| self.launch_error(op))
+            .and_then(|status| self.finish(op, &home, status, db));
+
+        match &out {
+            Output::Popup(tx) => (self.restart)(&|line: &str| {
+                let _ = tx.send(InstallMsg::Line(line.to_string()));
+            }),
+            Output::Terminal => (self.restart)(&|line: &str| println!("{line}")),
+        }
+        result
+    }
+
+    /// Runs an install or uninstall on its own thread, then sends
+    /// `InstallMsg::Finished` with "<name> installed." / "<name> uninstalled."
+    /// or the error. Opens its own database connection from `db_path`.
+    pub fn spawn(&self, op: Op, name: String, db_path: PathBuf, tx: Sender<InstallMsg>) {
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let db = match Database::open(&db_path) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(InstallMsg::Finished(Err(format!("failed to open DB: {e}"))));
+                    return;
+                }
+            };
+            let done = match op {
+                Op::Install(_) => "installed",
+                Op::Uninstall(_) => "uninstalled",
+                Op::Login => "logged in",
+            };
+            let result = this
+                .run(op, Some(&db), Output::Popup(&tx))
+                .map(|_| format!("{name} {done}."))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(InstallMsg::Finished(result));
+        });
+    }
+
+    /// After steamcmd exited: check the status and bring the library and
+    /// database in line with what steamcmd did.
+    fn finish(
+        &self,
+        op: Op,
+        home: &CmdHome,
+        status: ExitStatus,
+        db: Option<&Database>,
+    ) -> Result<()> {
+        match op {
+            Op::Install(app_id) => {
+                if !status.success() {
+                    return Err(anyhow!("steamcmd exited with {status} — {LOGIN_HINT}"));
+                }
+                // steamcmd wrote the manifest in its own directory; the client needs it in the library.
+                if !home.adopt_manifest(app_id, &self.steamlib)? {
+                    return Err(anyhow!("Manifest not found after install — Steam may not have recognized the game."));
+                }
+                if let Some(db) = db {
+                    db.mark_installed(app_id, true)?;
+                }
+            }
+            Op::Uninstall(app_id) => {
+                if !status.success() {
+                    return Err(anyhow!(
+                        "steamcmd app_uninstall exited with {status} — {LOGIN_HINT}"
+                    ));
+                }
+                // steamcmd removed the files and its own copy of the manifest;
+                // the library's copy is what the client reads.
+                let manifest = self.steamlib.join(format!("appmanifest_{app_id}.acf"));
+                if manifest.exists() {
+                    std::fs::remove_file(&manifest)?;
+                }
+                if let Some(db) = db {
+                    db.mark_installed(app_id, false)?;
+                }
+            }
+            Op::Login => {
+                if !status.success() {
+                    return Err(anyhow!("steamcmd exited with {status}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn launch_error(&self, op: Op) -> String {
+        match op {
+            Op::Login => format!(
+                "could not run {} — is steamcmd installed?",
+                self.binary.display()
+            ),
+            _ => format!(
+                "could not run {} — install steamcmd (Arch: AUR `steamcmd`) or set STEAMCMD",
+                self.binary.display()
+            ),
+        }
+    }
+}
+
+/// Runs steamcmd with stdin closed, sending each cleaned stdout line to `tx`
+/// as it arrives, and returns its exit status.
+fn run_streaming(mut cmd: Command, tx: &Sender<InstallMsg>) -> std::io::Result<ExitStatus> {
+    use std::io::{BufRead, BufReader};
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null())
+        .spawn()?;
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let cleaned = sanitize_line(&line);
+            if !cleaned.is_empty() {
+                let _ = tx.send(InstallMsg::Line(cleaned));
+            }
+        }
+    }
+    child.wait()
+}
+
+/// Strip ANSI escape sequences and progress-bar carriage returns from a line
+/// of steamcmd output. Steamcmd uses `\r` to redraw progress in place, so a
+/// single `\n`-terminated line can carry many overwritten frames plus CSI
+/// codes; rendering that raw produces visible garbage in the popup.
+fn sanitize_line(input: &str) -> String {
+    let frame = input.rsplit('\r').next().unwrap_or(input);
+
+    let mut out = String::with_capacity(frame.len());
+    let mut chars = frame.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                // Drop ANSI CSI sequence: ESC [ ... <final byte 0x40..=0x7E>.
+                if chars.next() == Some('[') {
+                    for b in chars.by_ref() {
+                        if matches!(b, '\x40'..='\x7e') {
+                            break;
+                        }
+                    }
+                }
+            }
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
 }
 
 #[cfg(test)]
@@ -129,9 +393,18 @@ mod tests {
         assert_eq!(fs::read_link(root.join("root")).unwrap(), root);
         assert_eq!(fs::read_link(root.join("steam")).unwrap(), root);
         assert_eq!(fs::read_link(root.join("steamcmd")).unwrap(), bin);
-        assert_eq!(fs::read_link(root.join("steamapps/common")).unwrap(), lib.join("common"));
-        assert!(lib.join("common").is_dir(), "the library's game folder is created if missing");
-        assert!(!root.join("steamapps").is_symlink(), "steamapps itself stays steamcmd's own");
+        assert_eq!(
+            fs::read_link(root.join("steamapps/common")).unwrap(),
+            lib.join("common")
+        );
+        assert!(
+            lib.join("common").is_dir(),
+            "the library's game folder is created if missing"
+        );
+        assert!(
+            !root.join("steamapps").is_symlink(),
+            "steamapps itself stays steamcmd's own"
+        );
         // Every run calls it again.
         h.prepare(&lib, Some(&bin)).unwrap();
     }
@@ -147,7 +420,10 @@ mod tests {
     fn steamcmd_runs_with_its_own_home() {
         let (d, h, _) = setup("cmd");
         let c = h.command(Path::new("steamcmd"));
-        let home = c.get_envs().find(|(k, _)| *k == "HOME").and_then(|(_, v)| v);
+        let home = c
+            .get_envs()
+            .find(|(k, _)| *k == "HOME")
+            .and_then(|(_, v)| v);
         assert_eq!(home, Some(d.join("cmdhome").as_os_str()));
     }
 
@@ -155,10 +431,16 @@ mod tests {
     fn an_installed_manifest_is_copied_to_the_library() {
         let (d, h, lib) = setup("adopt");
         h.prepare(&lib, None).unwrap();
-        assert!(!h.adopt_manifest(42, &lib).unwrap(), "nothing installed yet");
+        assert!(
+            !h.adopt_manifest(42, &lib).unwrap(),
+            "nothing installed yet"
+        );
         fs::write(d.join("cmdhome/.steam/steamapps/appmanifest_42.acf"), "acf").unwrap();
         assert!(h.adopt_manifest(42, &lib).unwrap());
-        assert_eq!(fs::read_to_string(lib.join("appmanifest_42.acf")).unwrap(), "acf");
+        assert_eq!(
+            fs::read_to_string(lib.join("appmanifest_42.acf")).unwrap(),
+            "acf"
+        );
     }
 
     #[test]
@@ -171,5 +453,192 @@ mod tests {
         assert_eq!(fs::read_to_string(ours).unwrap(), "from client");
         // A game the library doesn't know about is not an error here.
         h.lend_manifest(7, &lib).unwrap();
+    }
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    /// A scratch directory with a fake steamcmd and a library. The fake
+    /// records its HOME and arguments, prints some output and, for
+    /// `+app_update`, writes a manifest where real steamcmd would.
+    struct Fixture {
+        dir: PathBuf,
+        lib: PathBuf,
+        restarts: Arc<AtomicUsize>,
+        steamcmd: Steamcmd,
+    }
+
+    fn fixture(tag: &str, exit_code: i32) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("noguisteam-run-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let lib = dir.join("Steam/steamapps");
+        fs::create_dir_all(&lib).unwrap();
+        let bin = dir.join("fake-steamcmd");
+        fs::write(&bin, format!(
+            "#!/bin/sh\n\
+             echo \"$HOME\" > \"{log}/home\"\n\
+             echo \"$@\" > \"{log}/args\"\n\
+             printf '\\033[1mUpdate state\\033[0m 10%%\\rUpdate state 100%%\\n'\n\
+             printf '\\n'\n\
+             echo 'Success!'\n\
+             case \"$*\" in *app_update*) echo acf > \"$HOME/.steam/steamapps/appmanifest_42.acf\";; esac\n\
+             exit {exit_code}\n",
+            log = dir.display(),
+        )).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let counter = restarts.clone();
+        let restart: Restart = Arc::new(move |say: &dyn Fn(&str)| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            say("restarted");
+        });
+        let steamcmd = Steamcmd::new(bin, "alice".into(), lib.clone(), dir.join("cmdhome"))
+            .with_restart(restart, None);
+        Fixture {
+            dir,
+            lib,
+            restarts,
+            steamcmd,
+        }
+    }
+
+    fn lines(rx: &mpsc::Receiver<InstallMsg>) -> Vec<String> {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                InstallMsg::Line(l) => Some(l),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn read(dir: &Path, name: &str) -> String {
+        fs::read_to_string(dir.join(name))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn install_uses_own_home_streams_output_adopts_manifest_and_restarts() {
+        let f = fixture("install", 0);
+        let (tx, rx) = mpsc::channel();
+        f.steamcmd
+            .run(Op::Install(42), None, Output::Popup(&tx))
+            .unwrap();
+
+        assert_eq!(
+            read(&f.dir, "home"),
+            f.dir.join("cmdhome").display().to_string()
+        );
+        assert_eq!(
+            read(&f.dir, "args"),
+            "+login alice +app_update 42 validate +quit"
+        );
+        assert_eq!(lines(&rx), ["Update state 100%", "Success!", "restarted"]);
+        assert_eq!(
+            fs::read_to_string(f.lib.join("appmanifest_42.acf")).unwrap(),
+            "acf\n"
+        );
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failed_install_still_restarts_the_client() {
+        let f = fixture("install-fail", 5);
+        let (tx, rx) = mpsc::channel();
+        let err = f
+            .steamcmd
+            .run(Op::Install(42), None, Output::Popup(&tx))
+            .unwrap_err();
+        assert!(err.to_string().contains("noguisteam login"), "{err}");
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+        assert_eq!(lines(&rx).last().map(String::as_str), Some("restarted"));
+    }
+
+    #[test]
+    fn a_missing_binary_still_restarts_the_client() {
+        let mut f = fixture("nobin", 0);
+        f.steamcmd.binary = f.dir.join("does-not-exist");
+        let (tx, _rx) = mpsc::channel();
+        let err = f
+            .steamcmd
+            .run(Op::Uninstall(42), None, Output::Popup(&tx))
+            .unwrap_err();
+        assert!(err.to_string().contains("could not run"), "{err}");
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn uninstall_lends_the_manifest_removes_it_and_restarts() {
+        let f = fixture("uninstall", 0);
+        fs::write(f.lib.join("appmanifest_42.acf"), "from client").unwrap();
+        let (tx, rx) = mpsc::channel();
+        f.steamcmd
+            .run(Op::Uninstall(42), None, Output::Popup(&tx))
+            .unwrap();
+
+        assert_eq!(
+            read(&f.dir, "home"),
+            f.dir.join("cmdhome").display().to_string()
+        );
+        assert_eq!(read(&f.dir, "args"), "+login alice +app_uninstall 42 +quit");
+        let lent = f.dir.join("cmdhome/.steam/steamapps/appmanifest_42.acf");
+        assert_eq!(fs::read_to_string(lent).unwrap(), "from client");
+        assert!(!f.lib.join("appmanifest_42.acf").exists());
+        assert!(lines(&rx).contains(&"Success!".to_string()));
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn login_uses_own_home_and_restarts() {
+        let f = fixture("login", 0);
+        f.steamcmd.run(Op::Login, None, Output::Terminal).unwrap();
+        assert_eq!(
+            read(&f.dir, "home"),
+            f.dir.join("cmdhome").display().to_string()
+        );
+        assert_eq!(read(&f.dir, "args"), "+login alice +quit");
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn spawn_marks_the_database_and_reports_finished() {
+        let f = fixture("spawn", 0);
+        let db_path = f.dir.join("games.db");
+        let (tx, rx) = mpsc::channel();
+        f.steamcmd
+            .spawn(Op::Install(42), "Portal".into(), db_path.clone(), tx);
+        let finished = rx
+            .iter()
+            .find_map(|m| match m {
+                InstallMsg::Finished(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(finished, Ok("Portal installed.".to_string()));
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn steamcmd_output_is_streamed_and_the_status_returned() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = Command::new("sh");
+        c.args([
+            "-c",
+            "echo 'Removing app'; echo; printf 'ERROR! no manifest\\r\\n'; exit 3",
+        ]);
+        let status = run_streaming(c, &tx).unwrap();
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(lines(&rx), ["Removing app", "ERROR! no manifest"]);
+    }
+
+    #[test]
+    fn sanitize_keeps_last_progress_frame_without_escapes() {
+        let raw = " Update state (0x61) downloading, progress: 1.00\r\x1b[0m Update state (0x61) downloading, progress: 42.17\t(1 / 2)";
+        assert_eq!(
+            sanitize_line(raw),
+            "Update state (0x61) downloading, progress: 42.17 (1 / 2)"
+        );
     }
 }
