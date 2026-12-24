@@ -24,12 +24,14 @@
 
 use crate::app::InstallMsg;
 use crate::db::Database;
+use crate::steam::{acf_number, free_bytes_for, human_bytes};
 use anyhow::{anyhow, Context, Result};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 pub struct CmdHome {
     /// Given to steamcmd as HOME.
@@ -87,6 +89,22 @@ impl CmdHome {
         std::fs::copy(&ours, &theirs)
             .with_context(|| format!("could not copy the app manifest to {}", theirs.display()))?;
         Ok(true)
+    }
+
+    /// Bytes an install since `since` still had to write when steamcmd gave up
+    /// for lack of disk space. An older manifest is about another attempt.
+    fn disk_shortage(&self, app_id: u32, since: SystemTime) -> Option<u64> {
+        /// `UpdateResult` steamcmd records for "Not enough disk space".
+        const NO_SPACE: u64 = 12;
+        let manifest = self.manifest(app_id);
+        if std::fs::metadata(&manifest).ok()?.modified().ok()? < since {
+            return None;
+        }
+        let text = std::fs::read_to_string(&manifest).ok()?;
+        let number = |key| acf_number(&text, key);
+        (number("UpdateResult")? == NO_SPACE).then(|| {
+            number("BytesToStage").unwrap_or(0).saturating_sub(number("BytesStaged").unwrap_or(0))
+        })
     }
 
     /// Before an uninstall: steamcmd only uninstalls apps it has a manifest
@@ -356,6 +374,7 @@ impl Steamcmd {
             Op::Login => cmd.arg("+quit"),
         };
 
+        let begun = SystemTime::now();
         let status = match out {
             Output::Popup(tx) => run_streaming(cmd, tx, matches!(op, Op::Install(_)).then_some(stop)),
             Output::Terminal => cmd.status(),
@@ -365,6 +384,15 @@ impl Steamcmd {
             .and_then(|status| {
                 if stop.killed() {
                     return Err(anyhow!("stopped — install it again to continue where it left off"));
+                }
+                if let (Op::Install(app_id), false) = (op, status.success()) {
+                    if let Some(needed) = home.disk_shortage(app_id, begun) {
+                        // Downloads land in steamcmd's directory before they reach the library.
+                        let free = [&self.steamlib, &home.root().join("steamapps")].into_iter()
+                            .filter_map(|dir| free_bytes_for(dir)).min().unwrap_or(0);
+                        return Err(anyhow!("not enough disk space: it needs {} and {} is free",
+                            human_bytes(needed), human_bytes(free)));
+                    }
                 }
                 self.finish(op, &home, status, db)
             })
@@ -875,6 +903,29 @@ mod tests {
         assert!(story[1].contains("Waiting for your game"));
         assert_eq!(story[2..], ["Portal installed.", "started Second", "restarted", "Second installed."]);
         assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_full_disk_is_named_with_the_space_it_needs() {
+        let mut f = fixture("disk", 0);
+        f.steamcmd.binary = f.dir.join("full");
+        // What steamcmd left behind on a disk that was really too small.
+        fs::write(&f.steamcmd.binary, "#!/bin/sh\n\
+            printf '\"AppState\"\\n{\\n\\t\"UpdateResult\"\\t\\t\"12\"\\n\\t\"BytesToStage\"\\t\\t\"3221225472\"\\n\\t\"BytesStaged\"\\t\\t\"1073741824\"\\n}\\n' \
+            > \"$HOME/.steam/steamapps/appmanifest_42.acf\"\nexit 8\n").unwrap();
+        fs::set_permissions(&f.steamcmd.binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let install = |f: &Fixture| f.steamcmd
+            .run(Op::Install(42), None, Output::Popup(&tx), &Stop::default())
+            .unwrap_err().to_string();
+        let err = install(&f);
+        assert!(err.starts_with("not enough disk space: it needs 2.0 GB and "), "{err}");
+
+        // The next attempt fails before steamcmd touches the manifest.
+        fs::write(&f.steamcmd.binary, "#!/bin/sh\nexit 5\n").unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::File::open(f.dir.join("cmdhome/.steam/steamapps/appmanifest_42.acf")).unwrap().set_modified(old).unwrap();
+        assert!(install(&f).contains("noguisteam login"));
     }
 
     #[test]

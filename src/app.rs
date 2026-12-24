@@ -4,6 +4,8 @@ use crate::steamcmd::{Queue, Task};
 use crate::db::{Database, Game};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
 // ─────────────────────────────────────────────
@@ -80,6 +82,38 @@ impl Progress {
     }
 }
 
+/// Speed of the current stage, from the last half minute of progress lines.
+/// Counts bytes written to disk, like the progress itself; the download is
+/// compressed, so Steam's network speed is lower.
+#[derive(Debug, Clone, Default)]
+pub struct Speed {
+    stage:   String,
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl Speed {
+    const WINDOW: Duration = Duration::from_secs(30);
+    /// Less than this says too little.
+    const ENOUGH: Duration = Duration::from_secs(6);
+
+    fn add(&mut self, now: Instant, p: &Progress) {
+        // Another stage counts from zero again.
+        if self.stage != p.stage || self.samples.back().is_some_and(|&(_, done)| p.done < done) {
+            self.samples.clear();
+            self.stage.clone_from(&p.stage);
+        }
+        self.samples.push_back((now, p.done));
+        while self.samples.front().is_some_and(|&(t, _)| now - t > Self::WINDOW) {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn per_second(&self) -> Option<u64> {
+        let (&(t0, first), &(t1, last)) = (self.samples.front()?, self.samples.back()?);
+        (t1 - t0 >= Self::ENOUGH).then(|| ((last - first) as f64 / (t1 - t0).as_secs_f64()) as u64)
+    }
+}
+
 /// An install or uninstall that is running, or that ended and has not been
 /// dismissed. Those still waiting for their turn are in `App::queue`.
 #[derive(Debug, Clone)]
@@ -89,6 +123,7 @@ pub struct Job {
     pub uninstall: bool,
     pub output:    Vec<String>,
     pub progress:  Option<Progress>,
+    pub speed:     Speed,
     /// What noguisteam is doing itself, once steamcmd is out of the way.
     pub note:      Option<String>,
     /// None while running, then whether it worked.
@@ -98,7 +133,14 @@ pub struct Job {
 impl Job {
     pub fn new(task: Task) -> Self {
         let Task { app_id, name, uninstall, startup } = task;
-        Self { app_id, name, uninstall, output: startup, progress: None, note: None, success: None }
+        Self { app_id, name, uninstall, output: startup, progress: None, speed: Speed::default(), note: None, success: None }
+    }
+
+    /// Bytes per second and seconds left, while downloading.
+    pub fn pace(&self) -> Option<(u64, u64)> {
+        let p = self.progress.as_ref().filter(|p| p.stage == "downloading")?;
+        let speed = self.speed.per_second().filter(|&s| s > 0)?;
+        Some((speed, p.total.saturating_sub(p.done) / speed))
     }
 
     pub fn running(&self) -> bool { self.success.is_none() }
@@ -120,6 +162,7 @@ impl Job {
                         self.output.pop();
                     }
                     push_bounded(&mut self.output, line);
+                    self.speed.add(Instant::now(), &progress);
                     self.progress = Some(progress);
                 } else {
                     push_bounded(&mut self.output, line);
@@ -718,6 +761,27 @@ mod tests {
         assert_eq!(p.percent(), None);
         assert_eq!(Progress::parse("Success! App '90' fully installed."), None);
         assert_eq!(Progress::parse("Update state (0x61) downloading"), None);
+    }
+
+    #[test]
+    fn time_left_follows_recent_speed_and_starts_over_with_the_stage() {
+        let start = Instant::now();
+        let mut j = running();
+        let mut at = |secs: u64, stage: &str, done: u64| {
+            let p = Progress { stage: stage.into(), done, total: 1000 };
+            j.speed.add(start + Duration::from_secs(secs), &p);
+            j.progress = Some(p);
+            j.pace()
+        };
+        assert_eq!(at(0, "downloading", 0), None);
+        assert_eq!(at(2, "downloading", 200), None, "too early to tell");
+        assert_eq!(at(10, "downloading", 200), Some((20, 40)));
+        // The fast start has left the window: 100 bytes in the last 30 s.
+        assert_eq!(at(40, "downloading", 300), Some((3, 233)));
+        assert_eq!(at(71, "downloading", 300), None, "only one recent sample");
+        assert_eq!(at(80, "downloading", 300), None, "stalled: no made-up time");
+        assert_eq!(at(82, "verifying update", 10), None);
+        assert_eq!(at(92, "verifying update", 500), None, "only downloads get a time");
     }
 
     #[test]

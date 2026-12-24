@@ -97,47 +97,19 @@ pub fn free_bytes_for(path: &Path) -> Option<u64> {
     text.lines().nth(1)?.trim().parse::<u64>().ok()
 }
 
-/// Best-effort install size estimate. Steam's store API returns size as a
-/// localized free-text string ("Storage: 50 GB") that we can't parse robustly,
-/// so we use a coarse heuristic: median SizeOnDisk of currently-installed
-/// games (in bytes), or a 10 GB fallback when nothing is installed.
-pub fn installed_median_size(steamlib: &Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(steamlib) else { return 10 * 1024u64.pow(3); };
-    let mut sizes: Vec<u64> = Vec::new();
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("appmanifest_") || !name.ends_with(".acf") { continue; }
-        let path = entry.path();
-        let Ok(text) = std::fs::read_to_string(&path) else { continue; };
-        if let Some(size) = parse_acf_size(&text) {
-            sizes.push(size);
-        }
-    }
-    if sizes.is_empty() { return 10 * 1024u64.pow(3); }
-    sizes.sort_unstable();
-    sizes[sizes.len() / 2]
-}
-
-fn parse_acf_size(text: &str) -> Option<u64> {
-    // VDF lines look like: "\t\"SizeOnDisk\"\t\t\"1234567\""
-    for line in text.lines() {
-        let l = line.trim();
-        if !l.starts_with("\"SizeOnDisk\"") { continue; }
-        // Split out the quoted value at end of line.
-        let last_quote_end = l.rfind('"')?;
-        let pre = &l[..last_quote_end];
-        let last_quote_start = pre.rfind('"')?;
-        return l[last_quote_start + 1 .. last_quote_end].parse::<u64>().ok();
-    }
-    None
+/// A number from an app manifest, whose lines look like `\t"SizeOnDisk"\t\t"1234567"`.
+pub fn acf_number(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let mut quoted = l.split('"').skip(1).step_by(2);
+        (quoted.next()? == key).then(|| quoted.next()?.parse().ok())?
+    })
 }
 
 /// On-disk byte size of an installed game, from its appmanifest.
 pub fn game_size_on_disk(steamlib: &Path, app_id: u32) -> Option<u64> {
     let path = steamlib.join(format!("appmanifest_{}.acf", app_id));
     let text = std::fs::read_to_string(&path).ok()?;
-    parse_acf_size(&text)
+    acf_number(&text, "SizeOnDisk")
 }
 
 pub fn human_bytes(n: u64) -> String {
@@ -759,8 +731,8 @@ mod tests {
     #[test]
     fn acf_size_is_read_from_manifest() {
         let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"570\"\n\t\"SizeOnDisk\"\t\t\"123456789\"\n}\n";
-        assert_eq!(parse_acf_size(acf), Some(123_456_789));
-        assert_eq!(parse_acf_size("\"AppState\"\n{\n}\n"), None);
+        assert_eq!(acf_number(acf, "SizeOnDisk"), Some(123_456_789));
+        assert_eq!(acf_number("\"AppState\"\n{\n}\n", "SizeOnDisk"), None);
     }
 
     #[test]

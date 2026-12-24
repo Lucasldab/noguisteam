@@ -240,6 +240,10 @@ fn job_line(job: &Job) -> Line<'static> {
                 spans.push(Span::raw(format!(" {pct:>3}%")));
                 spans.push(Span::styled(
                     format!("  {}  {} / {}", p.stage, crate::steam::human_bytes(p.done), crate::steam::human_bytes(p.total)), dimmed));
+                if let Some((speed, left)) = job.pace() {
+                    spans.push(Span::styled(
+                        format!("  {}/s  {} left", crate::steam::human_bytes(speed), short_time(left)), dimmed));
+                }
             }
             // steamcmd says "unknown" once it is done with the files.
             None if p.stage == "unknown" => spans.push(Span::styled("finishing…", dimmed)),
@@ -251,16 +255,43 @@ fn job_line(job: &Job) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The newest lines that fit once wrapped. Words wrap early, so a row is
-/// counted a little narrower than it is.
-fn last_lines(lines: &[String], width: u16, height: u16) -> &[String] {
-    let row = usize::from(width).saturating_sub(10).max(1);
-    let mut rows = 0;
-    let fit = lines.iter().rev().take_while(|l| {
-        rows += l.chars().count().div_ceil(row).max(1);
-        rows <= usize::from(height)
-    }).count();
-    &lines[lines.len() - fit.max(1).min(lines.len())..]
+fn short_time(secs: u64) -> String {
+    match secs {
+        0..60      => "under 1 min".into(),
+        60..3600   => format!("{} min", secs.div_ceil(60)),
+        _          => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// Breaks a line into rows of at most `width` cells, between words where it
+/// can and inside a word (file paths) that is longer than a row.
+fn wrap(line: &str, width: usize) -> Vec<String> {
+    let cells = |s: &str| Span::raw(s).width();
+    let mut rows = vec![String::new()];
+    for word in line.split_inclusive(' ') {
+        if cells(rows.last().unwrap()) + cells(word.trim_end()) > width && !rows.last().unwrap().is_empty() {
+            rows.push(String::new());
+        }
+        for c in word.chars() {
+            let row = rows.last_mut().unwrap();
+            let mut longer = row.clone();
+            longer.push(c);
+            if cells(longer.trim_end()) > width && !row.is_empty() {
+                rows.push(c.to_string());
+            } else {
+                *row = longer;
+            }
+        }
+    }
+    rows
+}
+
+/// The newest rows of `lines` that fit, so the latest news is never cut off.
+fn last_rows(lines: &[String], width: u16, height: u16) -> Vec<Line<'static>> {
+    let mut rows: Vec<String> = lines.iter().flat_map(|l| wrap(l, usize::from(width).max(1))).collect();
+    let extra = rows.len().saturating_sub(usize::from(height));
+    rows.drain(..extra);
+    rows.into_iter().map(Line::from).collect()
 }
 
 fn shorten(s: &str, max: usize) -> String {
@@ -711,12 +742,10 @@ fn draw_install_popup(f: &mut Frame, job: &Job, area: Rect) {
         Some(false)           => (format!(" {name} — Failed ❌ "),  " Any key: close ", err()),
     };
 
-    let display: Vec<Line> = last_lines(&job.output, popup.width.saturating_sub(2), popup.height.saturating_sub(2))
-        .iter().map(|l| Line::from(l.as_str())).collect();
+    let display = last_rows(&job.output, popup.width.saturating_sub(2), popup.height.saturating_sub(2));
 
     f.render_widget(
         Paragraph::new(display)
-            .wrap(Wrap { trim: true })
             .block(Block::default().borders(Borders::ALL).title(title).title_bottom(hint)
                 .border_style(Style::default().fg(border_color))),
         popup,
@@ -949,7 +978,7 @@ mod tests {
 
     #[test]
     fn the_popup_always_shows_the_newest_line() {
-        let mut output: Vec<String> = (0..30).map(|i| format!("{i} {}", "long words here ".repeat(12))).collect();
+        let mut output: Vec<String> = (0..30).map(|i| format!("{i} {} '/a/{}'", "long words here ".repeat(4), "path".repeat(40))).collect();
         output.push("newest".into());
         let mut job = test_job(7, "X", output);
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
@@ -957,6 +986,21 @@ mod tests {
         assert!(term.backend().to_string().contains("newest"));
         job.output.clear();
         term.draw(|f| draw_install_popup(f, &job, f.area())).unwrap();
+    }
+
+    #[test]
+    fn rows_break_between_words_and_inside_long_paths() {
+        assert_eq!(wrap("one two three", 8), ["one two ", "three"]);
+        assert_eq!(wrap("to /very/long/path", 6), ["to ", "/very/", "long/p", "ath"]);
+        assert_eq!(wrap("❌ no", 5), ["❌ no"], "an emoji is two cells wide");
+        assert_eq!(wrap("", 5), [""]);
+    }
+
+    #[test]
+    fn install_time_is_short() {
+        assert_eq!(short_time(12), "under 1 min");
+        assert_eq!(short_time(61), "2 min");
+        assert_eq!(short_time(3600 + 25 * 60), "1 h 25 min");
     }
 
     #[test]

@@ -381,15 +381,7 @@ fn handle_library(
                 let app_id = game.app_id;
                 let mut startup = vec![format!("Starting install for {}…", game.name)];
                 if let Some(free) = steam::free_bytes_for(&config.steamlib) {
-                    let median = steam::installed_median_size(&config.steamlib);
-                    startup.push(format!(
-                        "💾 {} free on Steam library partition (median installed game: {}).",
-                        steam::human_bytes(free),
-                        steam::human_bytes(median),
-                    ));
-                    if free < median.saturating_mul(2) {
-                        startup.push("⚠️  Low disk space — install may fail.".to_string());
-                    }
+                    startup.push(format!("💾 {} free on the Steam library's disk.", steam::human_bytes(free)));
                 }
 
                 start(app, config, db_path, installs, Task { app_id, name: game.name, uninstall: false, startup });
