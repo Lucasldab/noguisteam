@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub struct CmdHome {
     /// Given to steamcmd as HOME.
@@ -97,7 +97,8 @@ impl CmdHome {
         /// `UpdateResult` steamcmd records for "Not enough disk space".
         const NO_SPACE: u64 = 12;
         let manifest = self.manifest(app_id);
-        if std::fs::metadata(&manifest).ok()?.modified().ok()? < since {
+        // File times lag the clock by a few milliseconds, hence the second of slack.
+        if std::fs::metadata(&manifest).ok()?.modified().ok()? + Duration::from_secs(1) < since {
             return None;
         }
         let text = std::fs::read_to_string(&manifest).ok()?;
@@ -910,9 +911,11 @@ mod tests {
         let mut f = fixture("disk", 0);
         f.steamcmd.binary = f.dir.join("full");
         // What steamcmd left behind on a disk that was really too small.
-        fs::write(&f.steamcmd.binary, "#!/bin/sh\n\
-            printf '\"AppState\"\\n{\\n\\t\"UpdateResult\"\\t\\t\"12\"\\n\\t\"BytesToStage\"\\t\\t\"3221225472\"\\n\\t\"BytesStaged\"\\t\\t\"1073741824\"\\n}\\n' \
-            > \"$HOME/.steam/steamapps/appmanifest_42.acf\"\nexit 8\n").unwrap();
+        let left = f.dir.join("left.acf");
+        fs::write(&left, "\"AppState\"\n{\n\t\"UpdateResult\"\t\t\"12\"\n\
+            \t\"BytesToStage\"\t\t\"3221225472\"\n\t\"BytesStaged\"\t\t\"1073741824\"\n}\n").unwrap();
+        fs::write(&f.steamcmd.binary, format!(
+            "#!/bin/sh\ncat '{}' > \"$HOME/.steam/steamapps/appmanifest_42.acf\"\nexit 8\n", left.display())).unwrap();
         fs::set_permissions(&f.steamcmd.binary, fs::Permissions::from_mode(0o755)).unwrap();
         let (tx, _rx) = mpsc::channel();
         let install = |f: &Fixture| f.steamcmd
