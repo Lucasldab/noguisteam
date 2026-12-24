@@ -91,10 +91,19 @@ noguisteam login    # cache the steamcmd login (once, or when it expires)
 
 ### Wishlist
 
+* `/` — incremental search
+* `l` — only games at their lowest Steam price
+* `d` — only Steam Deck Verified games
+* `m` — cycle the maximum price (20 → 50 → 100 → any)
+* `Esc` — clear the search and all filters
 * `r` — fetch / refresh sales
 * `s` — cycle sort (Best Deal → Discount → Price)
 * `o` — open store page in browser
 * `↑` / `↓` or `k` / `j` — navigate
+
+Best Deal ranks by discount, how close the price is to its Steam low, and reviews.
+Each row also shows positive reviews, early access (`EA`), whether there is a native
+Linux build, and the Steam Deck rating. Narrow windows hide some columns.
 
 ---
 

@@ -8,7 +8,7 @@ mod steam;
 mod steamcmd;
 mod ui;
 
-use app::{App, InstallMsg, InstallState, Tab, WishlistEntry, WishlistSort};
+use app::{App, InstallMsg, InstallState, Tab, WishlistEntry, WishlistFilter, WishlistSort};
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
     execute,
@@ -154,29 +154,15 @@ fn run(
 
     // ── Hydrate wishlist from on-disk cache; auto-refresh if stale (>6h) ──
     const WISHLIST_TTL_SECS: u64 = 6 * 3600;
-    if let Some((mut entries, age)) = db.load_wishlist_cache::<WishlistEntry>() {
-        sort_wishlist_entries(&mut entries, &app.wishlist_sort);
-        app.wishlist = entries;
+    if let Some((entries, age)) = db.load_wishlist_cache::<WishlistEntry>() {
+        app.set_wishlist(entries);
         let mins = age / 60;
         let label = if mins < 60 { format!("{}m", mins) } else { format!("{}h", mins / 60) };
         app.set_status(format!("Wishlist cached ({} ago — press R to refresh).", label));
 
         if age > WISHLIST_TTL_SECS && config.itad_key.is_some() {
             app.wishlist_loading = true;
-            let cfg    = config.clone();
-            let tx     = wishlist_tx.clone();
-            let client = http.clone();
-            let db_p   = db_path.to_path_buf();
-            thread::spawn(move || {
-                let result = (|| -> Result<Vec<WishlistEntry>, String> {
-                    let db2 = Database::open(&db_p).map_err(|e| e.to_string())?;
-                    let entries = steam::fetch_wishlist_sales(&client, &cfg, &db2)
-                        .map_err(|e| e.to_string())?;
-                    let _ = db2.save_wishlist_cache(&entries);
-                    Ok(entries)
-                })();
-                let _ = tx.send(result);
-            });
+            spawn_wishlist_fetch(config, db_path, http, wishlist_tx.clone());
         }
     }
 
@@ -212,10 +198,8 @@ fn run(
             dirty = true;
             app.wishlist_loading = false;
             match result {
-                Ok(mut entries) => {
-                    sort_wishlist_entries(&mut entries, &app.wishlist_sort);
-                    app.wishlist     = entries;
-                    app.wishlist_sel = 0;
+                Ok(entries) => {
+                    app.set_wishlist(entries);
                     app.set_status(format!("{} sales found.", app.wishlist.len()));
                 }
                 Err(e) => app.set_status(format!("Error: {}", e)),
@@ -421,6 +405,16 @@ fn handle_wishlist(
     http: &reqwest::blocking::Client,
     wishlist_tx: mpsc::Sender<Result<Vec<WishlistEntry>, String>>,
 ) {
+    if app.search_mode {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => { app.search_mode = false; }
+            KeyCode::Backspace => { app.wishlist_filter.search.pop(); app.filter_wishlist(); }
+            KeyCode::Char(c)   => { app.wishlist_filter.search.push(c); app.filter_wishlist(); }
+            _ => {}
+        }
+        return;
+    }
+
     match key.code {
         KeyCode::Up   | KeyCode::Char('k') => {
             if app.wishlist_sel > 0 {
@@ -429,7 +423,7 @@ fn handle_wishlist(
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            if app.wishlist_sel + 1 < app.wishlist.len() {
+            if app.wishlist_sel + 1 < app.wishlist_view.len() {
                 app.wishlist_sel += 1;
                 show_wishlist_url(app);
             }
@@ -440,11 +434,32 @@ fn handle_wishlist(
                 WishlistSort::Discount => WishlistSort::Price,
                 WishlistSort::Price    => WishlistSort::Deal,
             };
-            app.wishlist_sel = 0;
-            sort_wishlist(app);
+            app.sort_wishlist();
+        }
+        KeyCode::Char('/') => {
+            app.search_mode = true;
+        }
+        KeyCode::Char('l') => {
+            app.wishlist_filter.at_low = !app.wishlist_filter.at_low;
+            app.filter_wishlist();
+        }
+        KeyCode::Char('d') => {
+            app.wishlist_filter.deck_verified = !app.wishlist_filter.deck_verified;
+            app.filter_wishlist();
+        }
+        KeyCode::Char('m') => {
+            app.wishlist_filter.next_price_cap();
+            app.filter_wishlist();
+        }
+        KeyCode::Esc => {
+            if app.wishlist_filter != WishlistFilter::default() {
+                app.wishlist_filter = WishlistFilter::default();
+                app.filter_wishlist();
+            }
+            app.clear_status();
         }
         KeyCode::Char('o') | KeyCode::Char('O') => {
-            if let Some(entry) = app.wishlist.get(app.wishlist_sel) {
+            if let Some(entry) = app.selected_wish() {
                 let url = entry.url.clone();
                 let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
                 match std::process::Command::new(opener)
@@ -467,50 +482,40 @@ fn handle_wishlist(
                 return;
             }
             app.wishlist_loading = true;
-            app.wishlist.clear();
-            app.wishlist_sel = 0;
-            app.set_status("Fetching wishlist… (you can switch tabs)".to_string());
-
-            let cfg      = config.clone();
-            let tx       = wishlist_tx;
-            let client   = http.clone();
-            let db_p     = db_path.to_path_buf();
-            thread::spawn(move || {
-                let result = (|| -> Result<Vec<WishlistEntry>, String> {
-                    let db2 = Database::open(&db_p).map_err(|e| e.to_string())?;
-                    let entries = steam::fetch_wishlist_sales(&client, &cfg, &db2)
-                        .map_err(|e| e.to_string())?;
-                    // Refresh on-disk cache; ignore failure since the data is still good.
-                    let _ = db2.save_wishlist_cache(&entries);
-                    Ok(entries)
-                })();
-                let _ = tx.send(result);
-            });
+            app.set_status("Fetching wishlist… (you can keep using the UI)".to_string());
+            spawn_wishlist_fetch(config, db_path, http, wishlist_tx);
         }
         _ => {}
     }
 }
 
+fn spawn_wishlist_fetch(
+    config:  &steam::SteamConfig,
+    db_path: &Path,
+    http:    &reqwest::blocking::Client,
+    tx:      mpsc::Sender<Result<Vec<WishlistEntry>, String>>,
+) {
+    let cfg    = config.clone();
+    let db_p   = db_path.to_path_buf();
+    let client = http.clone();
+    thread::spawn(move || {
+        let result = (|| -> Result<Vec<WishlistEntry>, String> {
+            let db = Database::open(&db_p).map_err(|e| e.to_string())?;
+            let entries = steam::fetch_wishlist_sales(&client, &cfg, &db)
+                .map_err(|e| e.to_string())?;
+            // Refresh on-disk cache; ignore failure since the data is still good.
+            let _ = db.save_wishlist_cache(&entries);
+            Ok(entries)
+        })();
+        let _ = tx.send(result);
+    });
+}
+
 fn show_wishlist_url(app: &mut App) {
-    if let Some(entry) = app.wishlist.get(app.wishlist_sel) {
+    if let Some(entry) = app.selected_wish() {
         app.set_status(format!("O: open  |  {}", entry.url));
     }
 }
-
-fn sort_wishlist(app: &mut App) {
-    sort_wishlist_entries(&mut app.wishlist, &app.wishlist_sort);
-    app.wishlist_sel = 0;
-}
-
-fn sort_wishlist_entries(entries: &mut [app::WishlistEntry], sort: &WishlistSort) {
-    match sort {
-        WishlistSort::Deal     => entries.sort_by(|a, b| b.deal_score().total_cmp(&a.deal_score())
-                                      .then(b.discount_percent.cmp(&a.discount_percent))),
-        WishlistSort::Discount => entries.sort_by_key(|e| std::cmp::Reverse(e.discount_percent)),
-        WishlistSort::Price    => entries.sort_by(|a, b| a.current_price.total_cmp(&b.current_price)),
-    }
-}
-
 
 // ─────────────────────────────────────────────
 // Helpers
@@ -546,43 +551,11 @@ fn xdg_config_path(file: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// 100 reviews, regular price 100.
-    fn entry(name: &str, pct: u32, low: f64, reviews: u32) -> app::WishlistEntry {
-        app::WishlistEntry {
-            app_id: 0, name: name.into(), current_price: 100.0 - f64::from(pct), regular_price: 100.0,
-            discount_percent: pct, deal_tag: String::new(), store_low: Some(low),
-            historical_low: None, url: String::new(), review_pct: Some(reviews), review_count: 100,
-            linux: false, deck: 0, early_access: false,
-        }
-    }
-
     #[test]
     fn a_tmux_session_with_no_client_cannot_answer_the_image_query() {
         assert!(no_client_attached("0\n"));
         assert!(!no_client_attached("1\n"));
         assert!(!no_client_attached("2"));
         assert!(!no_client_attached(""), "unknown: query as before");
-    }
-
-    #[test]
-    fn deal_sort_ranks_by_discount_low_and_reviews() {
-        let mut v = vec![
-            entry("small markdown",   20, 80.0, 90),
-            entry("far above its low", 75, 5.0, 90),
-            entry("badly reviewed",   75, 25.0, 30),
-            entry("good deal",        75, 25.0, 90),
-            entry("not on sale",       0, 100.0, 90),
-        ];
-        sort_wishlist_entries(&mut v, &WishlistSort::Deal);
-        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["good deal", "badly reviewed", "small markdown", "far above its low", "not on sale"]);
-    }
-
-    #[test]
-    fn deal_sort_ignores_how_expensive_a_game_is() {
-        let cheap = app::WishlistEntry { current_price: 5.0, regular_price: 50.0, store_low: Some(5.0), ..entry("cheap", 90, 0.0, 90) };
-        let mut v = vec![entry("expensive", 67, 33.0, 90), cheap];
-        sort_wishlist_entries(&mut v, &WishlistSort::Deal);
-        assert_eq!(v[0].name, "cheap");
     }
 }

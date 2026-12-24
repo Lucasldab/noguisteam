@@ -168,8 +168,10 @@ pub struct App {
 
     // Wishlist tab
     pub wishlist:      Vec<WishlistEntry>,
-    pub wishlist_sel:  usize,
+    pub wishlist_view: Vec<usize>,   // indices into wishlist that pass the filter
+    pub wishlist_sel:  usize,        // index into wishlist_view
     pub wishlist_sort: WishlistSort,
+    pub wishlist_filter: WishlistFilter,
     pub wishlist_loading: bool,
 
     // Library sync
@@ -195,6 +197,36 @@ pub enum WishlistSort {
     Price,
 }
 
+/// Highest prices offered by the max-price filter, in the store's currency.
+const PRICE_CAPS: [u32; 3] = [20, 50, 100];
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WishlistFilter {
+    pub search:        String,
+    /// Only games at or below their lowest price on Steam.
+    pub at_low:        bool,
+    /// Only games Valve rates Verified on the Steam Deck.
+    pub deck_verified: bool,
+    pub max_price:     Option<u32>,
+}
+
+impl WishlistFilter {
+    pub fn matches(&self, e: &WishlistEntry) -> bool {
+        e.name.to_lowercase().contains(&self.search.to_lowercase())
+            && (!self.at_low || e.store_low.is_some_and(|low| e.current_price <= low))
+            && (!self.deck_verified || e.deck == 3)
+            && self.max_price.is_none_or(|max| e.current_price <= f64::from(max))
+    }
+
+    /// No cap → 20 → 50 → 100 → no cap.
+    pub fn next_price_cap(&mut self) {
+        self.max_price = match self.max_price {
+            None      => Some(PRICE_CAPS[0]),
+            Some(cap) => PRICE_CAPS.into_iter().find(|&c| c > cap),
+        };
+    }
+}
+
 impl App {
     pub fn new(db: &Database, steamlib: PathBuf) -> Result<Self> {
         let games = db.list_games()?;
@@ -210,8 +242,10 @@ impl App {
             show_help:        false,
             install_state:    InstallState::Idle,
             wishlist:         Vec::new(),
+            wishlist_view:    Vec::new(),
             wishlist_sel:     0,
             wishlist_sort:    WishlistSort::Deal,
+            wishlist_filter:  WishlistFilter::default(),
             wishlist_loading: false,
             sync_loading:     false,
             steamlib,
@@ -267,17 +301,57 @@ impl App {
         Ok(())
     }
 
+    // ── Wishlist ─────────────────────────────
+
+    pub fn selected_wish(&self) -> Option<&WishlistEntry> {
+        self.wishlist_view
+            .get(self.wishlist_sel)
+            .and_then(|&i| self.wishlist.get(i))
+    }
+
+    /// Replaces the sales, keeping the same game selected if it is still listed.
+    pub fn set_wishlist(&mut self, entries: Vec<WishlistEntry>) {
+        let selected = self.selected_wish().map(|e| e.url.clone());
+        self.wishlist = entries;
+        self.sort_wishlist();
+        self.wishlist_sel = selected
+            .and_then(|url| self.wishlist_view.iter().position(|&i| self.wishlist[i].url == url))
+            .unwrap_or(0);
+    }
+
+    /// Sorts by the current order and selects the first row.
+    pub fn sort_wishlist(&mut self) {
+        match self.wishlist_sort {
+            WishlistSort::Deal     => self.wishlist.sort_by(|a, b| b.deal_score().total_cmp(&a.deal_score())
+                                          .then(b.discount_percent.cmp(&a.discount_percent))),
+            WishlistSort::Discount => self.wishlist.sort_by_key(|e| std::cmp::Reverse(e.discount_percent)),
+            WishlistSort::Price    => self.wishlist.sort_by(|a, b| a.current_price.total_cmp(&b.current_price)),
+        }
+        self.filter_wishlist();
+    }
+
+    /// Applies the current filter and selects the first row.
+    pub fn filter_wishlist(&mut self) {
+        self.wishlist_view = self.wishlist.iter().enumerate()
+            .filter(|(_, e)| self.wishlist_filter.matches(e))
+            .map(|(i, _)| i)
+            .collect();
+        self.wishlist_sel = 0;
+    }
+
     // ── Tabs ─────────────────────────────────
 
     pub fn next_tab(&mut self) {
         let next = (self.active_tab.index() + 1) % Tab::titles().len();
         self.active_tab = Tab::from_index(next);
+        self.search_mode = false;
     }
 
     pub fn prev_tab(&mut self) {
         let i = self.active_tab.index();
         let prev = if i == 0 { Tab::titles().len() - 1 } else { i - 1 };
         self.active_tab = Tab::from_index(prev);
+        self.search_mode = false;
     }
 
     // ── Status bar ───────────────────────────
@@ -294,6 +368,100 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 100 reviews, regular price 100.
+    fn entry(name: &str, pct: u32, low: f64, reviews: u32) -> WishlistEntry {
+        WishlistEntry {
+            app_id: 0, name: name.into(), current_price: 100.0 - f64::from(pct), regular_price: 100.0,
+            discount_percent: pct, deal_tag: String::new(), store_low: Some(low),
+            historical_low: None, url: name.into(), review_pct: Some(reviews), review_count: 100,
+            linux: false, deck: 0, early_access: false,
+        }
+    }
+
+    fn app_with(entries: Vec<WishlistEntry>) -> App {
+        let db = Database::open(std::path::Path::new(":memory:")).unwrap();
+        let mut app = App::new(&db, PathBuf::new()).unwrap();
+        app.set_wishlist(entries);
+        app
+    }
+
+    fn shown(app: &App) -> Vec<&str> {
+        app.wishlist_view.iter().map(|&i| app.wishlist[i].name.as_str()).collect()
+    }
+
+    #[test]
+    fn deal_sort_ranks_by_discount_low_and_reviews() {
+        let app = app_with(vec![
+            entry("small markdown",    20, 80.0, 90),
+            entry("far above its low", 75, 5.0, 90),
+            entry("badly reviewed",    75, 25.0, 30),
+            entry("good deal",         75, 25.0, 90),
+            entry("not on sale",        0, 100.0, 90),
+        ]);
+        assert_eq!(shown(&app), ["good deal", "badly reviewed", "small markdown", "far above its low", "not on sale"]);
+    }
+
+    #[test]
+    fn deal_sort_ignores_how_expensive_a_game_is() {
+        let cheap = WishlistEntry { current_price: 5.0, regular_price: 50.0, store_low: Some(5.0), ..entry("cheap", 90, 0.0, 90) };
+        let app = app_with(vec![entry("expensive", 67, 33.0, 90), cheap]);
+        assert_eq!(shown(&app), ["cheap", "expensive"]);
+    }
+
+    #[test]
+    fn wishlist_filters_combine() {
+        let mut app = app_with(vec![
+            WishlistEntry { deck: 3, ..entry("Dome Keeper", 90, 10.0, 90) },
+            WishlistEntry { deck: 2, ..entry("Dome Other",  85, 15.0, 90) },
+            WishlistEntry { deck: 3, ..entry("Above Low",   85, 5.0, 90) },
+            WishlistEntry { deck: 3, ..entry("Pricey",      20, 80.0, 90) },
+        ]);
+        app.wishlist_filter.at_low = true;
+        app.filter_wishlist();
+        assert_eq!(shown(&app), ["Dome Keeper", "Dome Other", "Pricey"]);
+        app.wishlist_filter.deck_verified = true;
+        app.filter_wishlist();
+        assert_eq!(shown(&app), ["Dome Keeper", "Pricey"]);
+        app.wishlist_filter.max_price = Some(20);
+        app.filter_wishlist();
+        assert_eq!(shown(&app), ["Dome Keeper"]);
+
+        app.wishlist_filter = WishlistFilter { search: "dOmE".into(), ..Default::default() };
+        app.filter_wishlist();
+        assert_eq!(shown(&app), ["Dome Keeper", "Dome Other"]);
+        app.wishlist_filter.search = "nothing".into();
+        app.filter_wishlist();
+        assert!(app.selected_wish().is_none());
+    }
+
+    #[test]
+    fn price_cap_cycles_back_to_none() {
+        let mut f = WishlistFilter::default();
+        let caps: Vec<_> = (0..4).map(|_| { f.next_price_cap(); f.max_price }).collect();
+        assert_eq!(caps, [Some(20), Some(50), Some(100), None]);
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_selected_game_and_the_filter() {
+        let mut app = app_with(vec![entry("a", 90, 10.0, 90), entry("b", 50, 50.0, 90)]);
+        app.wishlist_sel = 1;
+        app.set_wishlist(vec![entry("a", 90, 10.0, 90), entry("new", 80, 20.0, 90), entry("b", 50, 50.0, 90)]);
+        assert_eq!(app.selected_wish().unwrap().name, "b");
+
+        app.wishlist_filter.max_price = Some(20);
+        app.set_wishlist(vec![entry("a", 90, 10.0, 90), entry("b", 50, 50.0, 90)]);
+        assert_eq!(shown(&app), ["a"]);
+        assert_eq!(app.selected_wish().unwrap().name, "a");
+    }
+
+    #[test]
+    fn switching_tabs_ends_typing() {
+        let mut app = app_with(vec![]);
+        app.search_mode = true;
+        app.next_tab();
+        assert!(!app.search_mode);
+    }
 
     fn running() -> InstallState {
         InstallState::Running { app_id: 7, output: vec!["Starting install for X…".into()] }

@@ -198,12 +198,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 /// Key hints for the active tab.
 fn key_hints(app: &App) -> &'static str {
     match app.active_tab {
-        Tab::Library if app.search_mode =>
+        Tab::Library | Tab::Wishlist if app.search_mode =>
             " ESC: Cancel search  |  Type to filter",
         Tab::Library =>
            " i install · u uninstall · p play · / search · l sync · ? keys",
         Tab::Wishlist =>
-           " r refresh · s sort · o open in browser · ? keys",
+           " / search · l at low · d Deck verified · m max price · s sort · o open · r refresh · ? keys",
         Tab::Stats =>
            " Tab next tab · ? keys · q quit",
     }
@@ -229,25 +229,7 @@ fn draw_game_list(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Length(3), Constraint::Min(0)])
         .split(area);
 
-    // Search box
-    let search_text: String = if app.search_mode {
-        format!("🔍 {}_", app.search)
-    } else if app.search.is_empty() {
-        " Search...".into()
-    } else {
-        format!("🔍 {}", app.search)
-    };
-    let search_style = if app.search_mode {
-        Style::default().fg(accent())
-    } else {
-        Style::default().fg(dim())
-    };
-    f.render_widget(
-        Paragraph::new(search_text)
-            .style(search_style)
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(border())).title(" Filter ")),
-        inner[0],
-    );
+    draw_search_box(f, &app.search, app.search_mode, inner[0]);
 
     // Game list
     let items: Vec<ListItem> = app.filtered.iter().map(|&i| {
@@ -273,6 +255,23 @@ fn draw_game_list(f: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default();
     state.select(if app.filtered.is_empty() { None } else { Some(app.selected) });
     f.render_stateful_widget(list, inner[1], &mut state);
+}
+
+fn draw_search_box(f: &mut Frame, search: &str, typing: bool, area: Rect) {
+    let text: String = if typing {
+        format!("🔍 {}_", search)
+    } else if search.is_empty() {
+        " Search...".into()
+    } else {
+        format!("🔍 {}", search)
+    };
+    let style = Style::default().fg(if typing { accent() } else { dim() });
+    f.render_widget(
+        Paragraph::new(text)
+            .style(style)
+            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(border())).title(" Filter ")),
+        area,
+    );
 }
 
 fn draw_game_detail(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rect) {
@@ -341,27 +340,28 @@ fn draw_game_detail(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: 
 // Wishlist tab
 // ─────────────────────────────────────────────
 fn draw_wishlist(f: &mut Frame, app: &App, area: Rect) {
-    if app.wishlist_loading {
+    if app.wishlist.is_empty() {
+        let (text, color) = if app.wishlist_loading {
+            ("⏳ Fetching wishlist sales…", accent())
+        } else {
+            ("Press R to fetch wishlist sales", dim())
+        };
         f.render_widget(
-            Paragraph::new("⏳ Fetching wishlist sales…")
+            Paragraph::new(text)
                 .alignment(Alignment::Center)
-                .style(Style::default().fg(accent()))
+                .style(Style::default().fg(color))
                 .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(border())).title(" Wishlist ")),
             area,
         );
         return;
     }
 
-    if app.wishlist.is_empty() {
-        f.render_widget(
-            Paragraph::new("Press R to fetch wishlist sales")
-                .alignment(Alignment::Center)
-                .style(Style::default().fg(dim()))
-                .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(border())).title(" Wishlist ")),
-            area,
-        );
-        return;
-    }
+    let inner = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .split(area);
+    draw_search_box(f, &app.wishlist_filter.search, app.search_mode, inner[0]);
+    let area = inner[1];
 
     let sort_label = match app.wishlist_sort {
         WishlistSort::Deal     => "Deal",
@@ -396,7 +396,8 @@ fn draw_wishlist(f: &mut Frame, app: &App, area: Rect) {
     let header = Row::new(columns.iter().map(|(title, _)| *title).collect::<Vec<_>>())
         .style(Style::default().fg(accent()).add_modifier(Modifier::BOLD));
 
-    let rows: Vec<Row> = app.wishlist.iter().map(|e| {
+    let rows: Vec<Row> = app.wishlist_view.iter().map(|&i| {
+        let e = &app.wishlist[i];
         let deal = Style::default().fg(deal_color(&e.deal_tag));
         let mut cells = vec![Cell::from(e.name.as_str())];
         if show_deal { cells.push(Cell::from(e.deal_tag.as_str()).style(deal)); }
@@ -417,12 +418,12 @@ fn draw_wishlist(f: &mut Frame, app: &App, area: Rect) {
     let table = Table::new(rows, columns.iter().map(|(_, width)| *width).collect::<Vec<_>>())
     .header(header)
     .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(border()))
-        .title(format!(" Wishlist Sales — sorted by {} ({} on sale) ", sort_label, app.wishlist.len())))
+        .title(wishlist_title(app, sort_label, sym)))
     .row_highlight_style(Style::default().fg(sel()).add_modifier(Modifier::BOLD))
     .highlight_symbol("▶ ");
 
     let mut state = ratatui::widgets::TableState::default();
-    state.select(Some(app.wishlist_sel));
+    state.select(if app.wishlist_view.is_empty() { None } else { Some(app.wishlist_sel) });
     f.render_stateful_widget(table, area, &mut state);
 }
 
@@ -540,6 +541,11 @@ const HELP: &[(&str, &str)] = &[
     ("l", "sync the library from Steam"),
     ("#", "Wishlist"),
     ("j / k  ↓ / ↑", "move"),
+    ("/", "search as you type (Enter or Esc to stop)"),
+    ("l", "only games at their lowest Steam price"),
+    ("d", "only Steam Deck Verified games"),
+    ("m", "max price: 20 → 50 → 100 → any"),
+    ("Esc", "clear the search, filters and status message"),
     ("r", "refresh sales from IsThereAnyDeal"),
     ("s", "sort: best deal → discount → price"),
     ("o", "open the store page in the browser"),
@@ -671,6 +677,19 @@ fn deal_color(tag: &str) -> Color {
     else if tag.contains("Cross") { Color::LightRed }
     else if tag.contains("Match") { warn() }
     else                          { ok()   }
+}
+
+/// Sort order, counts and active filters, plus a mark while refreshing.
+fn wishlist_title(app: &App, sort_label: &str, sym: &str) -> String {
+    let (shown, total) = (app.wishlist_view.len(), app.wishlist.len());
+    let count = if shown == total { total.to_string() } else { format!("{shown}/{total}") };
+    let mut title = format!(" Wishlist Sales — sorted by {sort_label} ({count} on sale) ");
+    let filter = &app.wishlist_filter;
+    if filter.at_low        { title.push_str("· Steam low "); }
+    if filter.deck_verified { title.push_str("· Deck verified "); }
+    if let Some(max) = filter.max_price { title.push_str(&format!("· up to {sym}{max} ")); }
+    if app.wishlist_loading { title.push_str("· ⏳ refreshing… "); }
+    title
 }
 
 /// Positive reviews, colored at Steam's own thresholds (70% positive, 40% mixed).
