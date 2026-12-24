@@ -246,9 +246,37 @@ pub struct WishlistEntry {
     pub cover_url:        Option<String>,
     #[serde(default)]
     pub screenshots:      Vec<String>,
+    /// Set when `current_price` is a bundle's price.
+    #[serde(default)]
+    pub bundle:           Option<BundleDeal>,
+}
+
+/// A bundle whose other games are all in the library. Steam then sells the
+/// missing one alone, with the bundle's extra discount.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BundleDeal {
+    pub name:        String,
+    /// Extra discount on top of the sale, in percent.
+    pub percent:     u32,
+    /// The bundle's games you own.
+    pub owned:       Vec<String>,
+    /// The game's price without the bundle.
+    pub plain_price: f64,
 }
 
 impl WishlistEntry {
+    /// Makes the bundle's price the entry's price, so that sorting and filters
+    /// use what the game would really cost.
+    pub fn apply_bundle(&mut self, name: String, percent: u32, owned: Vec<String>) {
+        let plain_price = self.current_price;
+        let price = plain_price * f64::from(100 - percent.min(100)) / 100.0;
+        self.current_price = (price * 100.0).round() / 100.0;
+        if self.regular_price > 0.0 {
+            self.discount_percent = ((1.0 - self.current_price / self.regular_price) * 100.0).round() as u32;
+        }
+        self.bundle = Some(BundleDeal { name, percent, owned, plain_price });
+    }
+
     /// Discount × how close the price is to its Steam low × reviews, each 0–1.
     /// The price itself plays no part, so cheap games compete with expensive
     /// ones, and a "sale" at several times the usual low sinks.
@@ -581,7 +609,7 @@ mod tests {
             historical_low: None, url: name.into(), review_pct: Some(reviews), review_count: 100,
             linux: false, deck: 0, early_access: false, tags: vec![],
             description: String::new(), cover_url: None, screenshots: vec![],
-            currency: String::new(), sale_ends: None,
+            currency: String::new(), sale_ends: None, bundle: None,
         }
     }
 
@@ -639,6 +667,19 @@ mod tests {
         app.wishlist_filter.search = "nothing".into();
         app.filter_wishlist();
         assert!(app.selected_wish().is_none());
+    }
+
+    #[test]
+    fn a_bundle_price_counts_everywhere() {
+        // Mind Over Magic on 2026-12-24, with Oxygen Not Included owned.
+        let mut e = WishlistEntry { current_price: 27.59, regular_price: 45.99, store_low: Some(22.0), ..entry("m", 40, 0.0, 90) };
+        let filter = WishlistFilter { at_low: true, ..Default::default() };
+        let (score, at_low) = (e.deal_score(), filter.matches(&e));
+        e.apply_bundle("Klei Colony Sim Bundle".into(), 25, vec!["Oxygen Not Included".into()]);
+        assert_eq!((e.current_price, e.discount_percent), (20.69, 55), "as on the Steam wishlist page");
+        assert_eq!(e.bundle.as_ref().unwrap().plain_price, 27.59);
+        assert!(e.deal_score() > score);
+        assert!(!at_low && filter.matches(&e));
     }
 
     #[test]

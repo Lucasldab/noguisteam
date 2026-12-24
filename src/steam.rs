@@ -4,6 +4,7 @@ use crate::app::WishlistEntry;
 use crate::db::Database;
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -323,6 +324,14 @@ struct WishlistInner {
 struct WishlistItem {
     appid: u32,
 }
+/// A bundle that takes something off each game in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BundleOffer {
+    id:      u32,
+    name:    String,
+    percent: u32,
+}
+
 /// What the store's batch lookup says about one app.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoreInfo {
@@ -337,6 +346,7 @@ pub struct StoreInfo {
     cover_url:    Option<String>,
     screenshots:  Vec<String>,
     sale_ends:    Option<u64>,
+    bundles:      Vec<BundleOffer>,
 }
 #[derive(Deserialize)]
 struct StoreItemsResponse {
@@ -367,6 +377,16 @@ struct StoreItem {
     assets:          StoreAssets,
     #[serde(default)]
     screenshots:     StoreScreenshots,
+    #[serde(default)]
+    purchase_options: Vec<StorePurchaseOption>,
+    /// Set on bundles only: every app in it.
+    #[serde(default)]
+    included_appids: Vec<u32>,
+    #[serde(default)]
+    included_items:  StoreIncludedItems,
+    /// The appid, bundleid or packageid, by the kind of item asked for.
+    #[serde(default)]
+    id:              u32,
     #[serde(default)]
     best_purchase_option: StorePurchase,
 }
@@ -413,6 +433,28 @@ struct TagList {
 struct StoreTag {
     tagid: u32,
     name:  String,
+}
+/// One way to buy a game: a package (the game itself) or a bundle.
+#[derive(Deserialize)]
+struct StorePurchaseOption {
+    bundleid:             Option<u32>,
+    #[serde(default)]
+    purchase_option_name: String,
+    #[serde(default)]
+    bundle_discount_pct:  u32,
+    /// All or nothing: owning part of it doesn't lower the price.
+    #[serde(default)]
+    must_purchase_as_set: bool,
+}
+#[derive(Deserialize, Default)]
+struct StoreIncludedItems {
+    #[serde(default)]
+    included_packages: Vec<StoreIncludedPackage>,
+}
+#[derive(Deserialize)]
+struct StoreIncludedPackage {
+    #[serde(default)]
+    included_appids: Vec<u32>,
 }
 #[derive(Deserialize, Default)]
 struct StorePlatforms {
@@ -488,12 +530,12 @@ pub fn fetch_wishlist_sales(
         .send()
         .context("ITAD lookup request failed")?;
     let itad_lookup_text = itad_lookup_resp.text().context("ITAD lookup: failed to read body")?;
-    let itad_map: std::collections::HashMap<String, Option<String>> =
+    let itad_map: HashMap<String, Option<String>> =
         serde_json::from_str(&itad_lookup_text)
             .with_context(|| format!("ITAD lookup: failed to decode JSON: {}", &itad_lookup_text[..itad_lookup_text.len().min(500)]))?;
 
     // steam appid → itad uuid
-    let steam_to_itad: std::collections::HashMap<u32, String> = itad_map
+    let steam_to_itad: HashMap<u32, String> = itad_map
         .into_iter()
         .filter_map(|(k, v)| {
             let uuid = v?;
@@ -502,7 +544,7 @@ pub fn fetch_wishlist_sales(
         })
         .collect();
 
-    let itad_to_steam: std::collections::HashMap<String, u32> = steam_to_itad
+    let itad_to_steam: HashMap<String, u32> = steam_to_itad
         .iter()
         .map(|(k, v)| (v.clone(), *k))
         .collect();
@@ -541,6 +583,11 @@ pub fn fetch_wishlist_sales(
     let names = resolve_names(&on_sale, db, &store);
     let tags = fetch_tag_names(client);
 
+    // Without this lookup the plain prices are still right.
+    let library: HashMap<u32, String> = db.list_games().unwrap_or_default()
+        .into_iter().map(|g| (g.app_id, g.name)).collect();
+    let mut bundles = usable_bundles(client, &store, &library, &config.country);
+
     let mut results = Vec::new();
     for item in price_items {
         let Some(best) = item.deals.iter()
@@ -554,9 +601,6 @@ pub fn fetch_wishlist_sales(
             .map(|a| a.amount);
         let store_low = best.store_low.as_ref().map(|a| a.amount);
 
-        let current = best.price.amount;
-        let deal_tag = classify_deal(current, store_low, historical_low, one_year_low);
-
         let steam_appid = itad_to_steam.get(&item.id).copied().unwrap_or(0);
         let name = names.get(&steam_appid)
             .cloned()
@@ -569,15 +613,15 @@ pub fn fetch_wishlist_sales(
 
         let info = store.get(&steam_appid).cloned().unwrap_or_default();
 
-        results.push(WishlistEntry {
+        let mut entry = WishlistEntry {
             app_id:           steam_appid,
             name,
-            current_price:    current,
+            current_price:    best.price.amount,
             regular_price:    best.regular.amount,
             currency:         best.price.currency.clone(),
             sale_ends:        info.sale_ends,
             discount_percent: best.cut,
-            deal_tag,
+            deal_tag:         String::new(),
             store_low,
             historical_low,
             url,
@@ -590,7 +634,13 @@ pub fn fetch_wishlist_sales(
             description:      info.description,
             cover_url:        info.cover_url,
             screenshots:      info.screenshots,
-        });
+            bundle:           None,
+        };
+        if let Some((offer, owned)) = bundles.remove(&steam_appid) {
+            entry.apply_bundle(offer.name, offer.percent, owned);
+        }
+        entry.deal_tag = classify_deal(entry.current_price, store_low, historical_low, one_year_low);
+        results.push(entry);
     }
 
     Ok(results)
@@ -601,8 +651,8 @@ pub fn fetch_wishlist_sales(
 fn resolve_names(
     app_ids: &[u32],
     db: &Database,
-    store: &std::collections::HashMap<u32, StoreInfo>,
-) -> std::collections::HashMap<u32, String> {
+    store: &HashMap<u32, StoreInfo>,
+) -> HashMap<u32, String> {
     app_ids.iter().map(|&appid| {
         let cached = db.cached_app_name(appid);
         let from_store = store.get(&appid).map(|i| i.name.clone());
@@ -623,7 +673,7 @@ fn fetch_store_info(
     client: &reqwest::blocking::Client,
     app_ids: &[u32],
     country: &str,
-) -> std::collections::HashMap<u32, StoreInfo> {
+) -> HashMap<u32, StoreInfo> {
     // The query travels in the URL, so keep each batch well under URL limits.
     const STORE_CHUNK: usize = 100;
     app_ids.chunks(STORE_CHUNK)
@@ -634,23 +684,104 @@ fn fetch_store_info(
                 "data_request": { 
                     "include_reviews": true, "include_platforms": true, "include_release": true,
                     "include_basic_info": true, "include_assets": true, "include_screenshots": true,
-                    "include_tag_count": 6,
+                    "include_tag_count": 6, "include_all_purchase_options": true,
                 },
             });
-            let text = client
-                .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
-                .query(&[("input_json", query.to_string())])
-                .send().ok()?
-                .error_for_status().ok()?
-                .text().ok()?;
-            parse_store_info(&text).ok()
+            parse_store_info(&store_items(client, &query)?).ok()
         })
         .flatten()
         .collect()
 }
 
+/// One `GetItems` request; None when it fails.
+fn store_items(client: &reqwest::blocking::Client, query: &serde_json::Value) -> Option<String> {
+    client
+        .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
+        .query(&[("input_json", query.to_string())])
+        .send().ok()?
+        .error_for_status().ok()?
+        .text().ok()
+}
+
+/// Per game, the best bundle in which only that game is missing from the
+/// library, with the names of the owned ones.
+fn usable_bundles(
+    client: &reqwest::blocking::Client,
+    store: &HashMap<u32, StoreInfo>,
+    library: &HashMap<u32, String>,
+    country: &str,
+) -> HashMap<u32, (BundleOffer, Vec<String>)> {
+    // First the app lists, for the thousand or more bundles there are …
+    let ids: HashSet<u32> = store.values().flat_map(|i| &i.bundles).map(|b| b.id).collect();
+    let apps: HashMap<u32, Vec<u32>> = fetch_bundles(client, &ids, country, false)
+        .into_iter().map(|b| (b.id, b.included_appids)).collect();
+    let candidates = one_game_short(store, library, &apps);
+    // … then the full contents of the few left: some hold packages (such as
+    // DLC) that the app list doesn't mention and the library can't confirm.
+    let ids = candidates.iter().map(|(_, b)| b.id).collect();
+    let complete: HashSet<u32> = fetch_bundles(client, &ids, country, true).into_iter()
+        .filter(StoreItem::lists_everything)
+        .map(|b| b.id)
+        .collect();
+    best_bundles(candidates.into_iter().filter(|(_, b)| complete.contains(&b.id)), library, &apps)
+}
+
+/// Every (game, bundle) where that game is the only one not in the library.
+fn one_game_short<'a>(
+    store: &'a HashMap<u32, StoreInfo>,
+    library: &HashMap<u32, String>,
+    apps: &HashMap<u32, Vec<u32>>,
+) -> Vec<(u32, &'a BundleOffer)> {
+    store.iter()
+        .flat_map(|(&game, info)| info.bundles.iter().map(move |b| (game, b)))
+        .filter(|(game, b)| apps.get(&b.id).is_some_and(|apps| {
+            apps.len() > 1 && apps.contains(game) && apps.iter().all(|a| a == game || library.contains_key(a))
+        }))
+        .collect()
+}
+
+/// Per game the bundle with the highest discount, and the owned games in it.
+fn best_bundles<'a>(
+    offers: impl Iterator<Item = (u32, &'a BundleOffer)>,
+    library: &HashMap<u32, String>,
+    apps: &HashMap<u32, Vec<u32>>,
+) -> HashMap<u32, (BundleOffer, Vec<String>)> {
+    let mut best: HashMap<u32, (BundleOffer, Vec<String>)> = HashMap::new();
+    for (game, offer) in offers {
+        // Of equal ones the oldest, so a refresh doesn't switch between them.
+        let rank = |b: &BundleOffer| (b.percent, std::cmp::Reverse(b.id));
+        if best.get(&game).is_none_or(|(b, _)| rank(offer) > rank(b)) {
+            let owned = apps[&offer.id].iter().filter(|a| **a != game).filter_map(|a| library.get(a).cloned()).collect();
+            best.insert(game, (offer.clone(), owned));
+        }
+    }
+    best
+}
+
+impl StoreItem {
+    /// Whether a bundle's app list covers all its packages.
+    fn lists_everything(&self) -> bool {
+        self.included_items.included_packages.iter().all(|p| {
+            !p.included_appids.is_empty() && p.included_appids.iter().all(|a| self.included_appids.contains(a))
+        })
+    }
+}
+
+fn fetch_bundles(client: &reqwest::blocking::Client, ids: &HashSet<u32>, country: &str, contents: bool) -> Vec<StoreItem> {
+    let ids: Vec<u32> = ids.iter().copied().collect();
+    let fetch = |chunk: &[u32]| {
+        let text = store_items(client, &serde_json::json!({
+            "ids": chunk.iter().map(|id| serde_json::json!({ "bundleid": id })).collect::<Vec<_>>(),
+            "context": { "language": "english", "country_code": country },
+            "data_request": { "include_included_items": contents },
+        }))?;
+        serde_json::from_str::<StoreItemsResponse>(&text).ok().map(|b| b.response.store_items)
+    };
+    ids.chunks(100).filter_map(fetch).flatten().collect()
+}
+
 /// Names of the store's tags; empty when the lookup fails.
-fn fetch_tag_names(client: &reqwest::blocking::Client) -> std::collections::HashMap<u32, String> {
+fn fetch_tag_names(client: &reqwest::blocking::Client) -> HashMap<u32, String> {
     client.get("https://api.steampowered.com/IStoreService/GetTagList/v1/")
         .query(&[("language", "english")])
         .send()
@@ -687,6 +818,10 @@ fn parse_store_info(text: &str) -> Result<Vec<(u32, StoreInfo)>> {
                 screenshots:  i.screenshots.all_ages_screenshots.iter()
                     .take(SCREENSHOTS)
                     .map(|s| format!("{STORE_ASSETS}/{}", s.filename.replacen(".jpg", ".600x338.jpg", 1)))
+                    .collect(),
+                bundles:      i.purchase_options.into_iter()
+                    .filter(|o| !o.must_purchase_as_set && o.bundle_discount_pct > 0)
+                    .filter_map(|o| Some(BundleOffer { id: o.bundleid?, name: o.purchase_option_name.trim().into(), percent: o.bundle_discount_pct }))
                     .collect(),
             })
         })
@@ -743,7 +878,7 @@ mod tests {
             [],
         ).unwrap();
         let wished = StoreInfo { name: "Wished".into(), ..Default::default() };
-        let store = std::collections::HashMap::from([(20, wished)]);
+        let store = HashMap::from([(20, wished)]);
 
         let names = resolve_names(&[10, 20, 30], &db, &store);
         assert_eq!(names[&10], "Owned");
@@ -751,7 +886,7 @@ mod tests {
         assert_eq!(names[&30], "AppID 30");
 
         // Store unreachable on the next refresh: the cached name is used.
-        let names = resolve_names(&[20], &db, &std::collections::HashMap::new());
+        let names = resolve_names(&[20], &db, &HashMap::new());
         assert_eq!(names[&20], "Wished");
     }
 
@@ -762,6 +897,10 @@ mod tests {
              "reviews":{"summary_filtered":{"review_count":200,"percent_positive":66}},
              "platforms":{"windows":true,"steamos_linux":true,"steam_deck_compat_category":3},
              "best_purchase_option":{"active_discounts":[{"discount_end_date":1799085600}]},
+             "purchase_options":[{"packageid":1,"purchase_option_name":"Early"},
+                {"bundleid":7,"purchase_option_name":" Pair ","bundle_discount_pct":10,"must_purchase_as_set":false},
+                {"bundleid":8,"purchase_option_name":"Set","bundle_discount_pct":20,"must_purchase_as_set":true},
+                {"bundleid":9,"purchase_option_name":"No extra","must_purchase_as_set":false}],
              "tagids":[19,122],"basic_info":{"short_description":"Dig. "},
              "assets":{"asset_url_format":"steam/apps/5/${FILENAME}?t=1","header":"ab/header.jpg"},
              "screenshots":{"all_ages_screenshots":[{"filename":"steam/apps/5/ss_1.jpg?t=1","ordinal":1}]}},
@@ -771,10 +910,43 @@ mod tests {
             (5, StoreInfo { name: "Early".into(), review_pct: Some(66), review_count: 200, linux: true, deck: 3, early_access: true,
                 sale_ends: Some(1_799_085_600), tag_ids: vec![19, 122], description: "Dig.".into(),
                 cover_url: Some(format!("{STORE_ASSETS}/steam/apps/5/ab/header.jpg?t=1")),
-                screenshots: vec![format!("{STORE_ASSETS}/steam/apps/5/ss_1.600x338.jpg?t=1")] }),
+                screenshots: vec![format!("{STORE_ASSETS}/steam/apps/5/ss_1.600x338.jpg?t=1")],
+                bundles: vec![BundleOffer { id: 7, name: "Pair".into(), percent: 10 }] }),
             (6, StoreInfo { name: "Bare".into(), ..Default::default() }),
         ]);
         assert!(parse_store_info(r#"{"response":{}}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_bundle_counts_only_when_one_game_is_missing() {
+        let offer = |id, percent| BundleOffer { id, name: format!("B{id}"), percent };
+        let store = HashMap::from([
+            (1, StoreInfo { bundles: vec![offer(10, 10), offer(11, 25), offer(12, 40), offer(13, 50), offer(14, 60), offer(9, 25)], ..Default::default() }),
+            (2, StoreInfo { bundles: vec![offer(12, 40)], ..Default::default() }),
+        ]);
+        let library = HashMap::from([(100, "Owned".to_string()), (101, "Also Owned".into())]);
+        let apps = HashMap::from([
+            (10, vec![1, 100]),
+            (11, vec![100, 1, 101]),
+            (12, vec![1, 2]),        // the other one is not owned
+            (13, vec![1]),           // nothing to own
+            (9,  vec![1, 101]),      // same discount as 11, older
+        ]);                          // 14: contents unknown
+        let candidates = one_game_short(&store, &library, &apps);
+        let mut ids: Vec<u32> = candidates.iter().map(|(_, b)| b.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [9, 10, 11]);
+        let best = best_bundles(candidates.into_iter(), &library, &apps);
+        assert_eq!(best, HashMap::from([(1, (offer(9, 25), vec!["Also Owned".to_string()]))]));
+    }
+
+    #[test]
+    fn a_bundle_with_something_unlisted_is_not_trusted() {
+        let bundle = |packages: &str| serde_json::from_str::<StoreItem>(&format!(
+            r#"{{"id":5,"included_appids":[1,2],"included_items":{{"included_packages":[{packages}]}}}}"#)).unwrap();
+        assert!(bundle(r#"{"included_appids":[1]},{"included_appids":[2]}"#).lists_everything());
+        assert!(!bundle(r#"{"included_appids":[1]},{"name":"Some DLC"}"#).lists_everything());
+        assert!(!bundle(r#"{"included_appids":[1,3]}"#).lists_everything());
     }
 
     #[test]

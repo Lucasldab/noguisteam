@@ -106,6 +106,8 @@ noguisteam login    # cache the steamcmd login (once, or when it expires)
 The selected game's cover, screenshots, tags and short description are shown beside the
 list, or below it in a narrow window.
 
+A `+` after a price means it includes a bundle discount you get because you own the bundle's other games; the preview names the bundle. Refresh the library (`l` in Library) after buying games to keep this right.
+
 Best Deal ranks by discount, how close the price is to its Steam low, and reviews.
 Each row also shows the days left in the sale, positive reviews, early access (`EA`), whether there is a native
 Linux build, and the Steam Deck rating. Narrow windows hide some columns.

@@ -1,7 +1,7 @@
 // ui.rs — Ratatui rendering
 
 use crate::cover::ImageRenderer;
-use crate::app::{App, Job, Tab, WishlistSort};
+use crate::app::{App, BundleDeal, Job, Tab, WishlistSort};
 use crate::db::Game;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -522,7 +522,7 @@ fn draw_wishlist(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rec
 
     let mut columns = vec![("Game", Constraint::Min(18))];
     if show_deal { columns.push(("Deal", Constraint::Length(21))); }
-    columns.push(("Price", Constraint::Length(9)));
+    columns.push(("Price", Constraint::Length(10)));
     if show_all  { columns.push(("Regular", Constraint::Length(9))); }
     columns.extend([
         ("Discount",  Constraint::Length(8)),
@@ -543,7 +543,8 @@ fn draw_wishlist(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rec
         let deal = Style::default().fg(deal_color(&e.deal_tag));
         let mut cells = vec![Cell::from(e.name.as_str())];
         if show_deal { cells.push(Cell::from(e.deal_tag.as_str()).style(deal)); }
-        cells.push(Cell::from(money(e.current_price)).style(if show_deal { Style::default() } else { deal }));
+        let price = format!("{}{}", money(e.current_price), if e.bundle.is_some() { "+" } else { "" });
+        cells.push(Cell::from(price).style(if show_deal { Style::default() } else { deal }));
         if show_all  { cells.push(Cell::from(money(e.regular_price)).style(Style::default().fg(dim()))); }
         cells.extend([
             Cell::from(format!("-{}%", e.discount_percent)).style(Style::default().fg(warn())),
@@ -868,11 +869,20 @@ fn draw_wish_text(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Paragraph::new("No game selected.").style(Style::default().fg(dim())).block(panel(String::new())), area);
         return;
     };
-    let lines = vec![
-        Line::from(Span::styled(e.tags.join(" · "), Style::default().fg(accent()))),
-        Line::from(e.description.as_str()),
-    ];
+    let mut lines = vec![Line::from(Span::styled(e.tags.join(" · "), Style::default().fg(accent())))];
+    if let Some(b) = &e.bundle { lines.push(Line::from(Span::styled(bundle_text(b, &currency_symbol(&e.currency)), Style::default().fg(ok())))); }
+    lines.push(Line::from(e.description.as_str()));
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(panel(format!(" {} ", e.name))), area);
+}
+
+/// Why the price has a `+`.
+fn bundle_text(b: &BundleDeal, sym: &str) -> String {
+    let owned = match b.owned.as_slice() {
+        [one]            => one.clone(),
+        [one, rest @ ..] => format!("{one} and {} more", rest.len()),
+        []               => "the rest".into(),
+    };
+    format!("+ {}% off in “{}”, as you own {owned} ({sym}{:.2} without)", b.percent, b.name, b.plain_price)
 }
 
 fn panel(title: String) -> Block<'static> {
@@ -1014,6 +1024,14 @@ mod tests {
         assert_eq!(currency_symbol("EUR"), "€");
         assert_eq!(currency_symbol("BRL"), "R$");
         assert_eq!(currency_symbol("NOK"), "NOK ");
+    }
+
+    #[test]
+    fn the_bundle_is_explained() {
+        let mut b = BundleDeal { name: "Pair".into(), percent: 10, owned: vec!["A".into()], plain_price: 29.24 };
+        assert_eq!(bundle_text(&b, "R$"), "+ 10% off in “Pair”, as you own A (R$29.24 without)");
+        b.owned.extend(["B".into(), "C".into()]);
+        assert!(bundle_text(&b, "R$").contains("as you own A and 2 more"));
     }
 
     #[test]
