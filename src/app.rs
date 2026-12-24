@@ -1,5 +1,6 @@
 // app.rs — Central application state
 
+use crate::steamcmd::{Queue, Task};
 use crate::db::{Database, Game};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,8 @@ pub const INSTALL_OUTPUT_CAP: usize = 200;
 /// outcome: steamcmd output often says "error" or "failed" about harmless things.
 #[derive(Debug, Clone)]
 pub enum InstallMsg {
+    /// This task's turn has come; what follows is about it.
+    Started(Task),
     /// One line of steamcmd output.
     Line(String),
     /// Something noguisteam itself is doing; also shown in the progress line.
@@ -77,8 +80,8 @@ impl Progress {
     }
 }
 
-/// The install or uninstall that is running, or that ended and has not been
-/// dismissed. There is one at a time: steamcmd runs share a Steam directory.
+/// An install or uninstall that is running, or that ended and has not been
+/// dismissed. Those still waiting for their turn are in `App::queue`.
 #[derive(Debug, Clone)]
 pub struct Job {
     pub app_id:    u32,
@@ -88,15 +91,14 @@ pub struct Job {
     pub progress:  Option<Progress>,
     /// What noguisteam is doing itself, once steamcmd is out of the way.
     pub note:      Option<String>,
-    /// Popup closed; the progress line above the key hints stays.
-    pub hidden:    bool,
     /// None while running, then whether it worked.
     pub success:   Option<bool>,
 }
 
 impl Job {
-    pub fn new(app_id: u32, name: String, uninstall: bool, output: Vec<String>) -> Self {
-        Self { app_id, name, uninstall, output, progress: None, note: None, hidden: false, success: None }
+    pub fn new(task: Task) -> Self {
+        let Task { app_id, name, uninstall, startup } = task;
+        Self { app_id, name, uninstall, output: startup, progress: None, note: None, success: None }
     }
 
     pub fn running(&self) -> bool { self.success.is_none() }
@@ -106,6 +108,7 @@ impl Job {
     pub fn feed(&mut self, msg: InstallMsg) -> bool {
         if !self.running() { return false; }
         match msg {
+            InstallMsg::Started(_) => false,
             InstallMsg::Line(line) => {
                 if line.contains("Waiting for confirmation") {
                     if !self.output.iter().any(|l| l.contains("📱")) {
@@ -239,7 +242,11 @@ pub struct App {
     pub show_help:     bool,
 
     // Install/uninstall
-    pub job:           Option<Job>,
+    /// In the order they started; only the last one can be running.
+    pub jobs:          Vec<Job>,
+    /// The game whose job the popup shows.
+    pub popup:         Option<u32>,
+    pub queue:         Queue,
     /// The key that was just answered with a warning.
     pub confirm:       Option<Confirm>,
 
@@ -318,7 +325,9 @@ impl App {
             search:           String::new(),
             search_mode:      false,
             show_help:        false,
-            job:              None,
+            jobs:             Vec::new(),
+            popup:            None,
+            queue:            Queue::default(),
             confirm:          None,
             wishlist:         Vec::new(),
             wishlist_view:    Vec::new(),
@@ -341,44 +350,58 @@ impl App {
 
     // ── Install / uninstall ──────────────────
 
-    pub fn job_running(&self) -> bool {
-        self.job.as_ref().is_some_and(Job::running)
+    pub fn running_job(&self) -> Option<&Job> {
+        self.jobs.last().filter(|j| j.running())
     }
 
-    /// Feeds the job; true when it just succeeded.
+    pub fn popup_job(&self) -> Option<&Job> {
+        self.jobs.iter().find(|j| Some(j.app_id) == self.popup)
+    }
+
+    /// Drops what is known about a game's previous job.
+    pub fn forget_job(&mut self, app_id: u32) {
+        self.jobs.retain(|j| j.app_id != app_id);
+    }
+
+    /// Takes one message from the worker; true when a job just succeeded.
     pub fn feed_job(&mut self, msg: InstallMsg) -> bool {
-        self.job.as_mut().is_some_and(|j| j.feed(msg))
+        if let InstallMsg::Started(task) = msg {
+            self.forget_job(task.app_id);
+            self.jobs.push(Job::new(task));
+            return false;
+        }
+        self.jobs.last_mut().is_some_and(|j| j.feed(msg))
     }
 
     /// Keys while the popup is open go to the popup, so nothing happens unseen
     /// behind it: Esc hides a running job, any key closes a finished one.
     pub fn popup_key(&mut self, esc: bool) -> PopupKey {
-        match &mut self.job {
-            Some(j) if !j.hidden && j.running() => { j.hidden = esc; PopupKey::Handled }
-            Some(j) if !j.hidden                => { self.job = None; PopupKey::Handled }
-            _ => PopupKey::NotOpen,
-        }
+        let Some((app_id, running)) = self.popup_job().map(|j| (j.app_id, j.running())) else {
+            return PopupKey::NotOpen;
+        };
+        if !running { self.forget_job(app_id); }
+        if !running || esc { self.popup = None; }
+        PopupKey::Handled
     }
 
-    /// Esc on a finished job whose popup is hidden clears its line.
+    /// Esc clears the finished jobs; false if there were none.
     pub fn dismiss_finished(&mut self) -> bool {
-        let done = self.job.as_ref().is_some_and(|j| !j.running());
-        if done { self.job = None; }
-        done
+        let before = self.jobs.len();
+        self.jobs.retain(Job::running);
+        self.jobs.len() < before
     }
 
-    /// Reopens the popup if this game's job is running or failed.
+    /// Opens the popup if this game's job is running or failed.
     pub fn show_job(&mut self, app_id: u32) -> bool {
-        match &mut self.job {
-            Some(j) if j.app_id == app_id && j.success != Some(true) => { j.hidden = false; true }
-            _ => false,
-        }
+        let found = self.jobs.iter().any(|j| j.app_id == app_id && j.success != Some(true));
+        if found { self.popup = Some(app_id); }
+        found
     }
 
     /// With a job running, true only on the second press in a row; the first
     /// shows `warning`. Without one, always true.
     pub fn confirmed(&mut self, what: Confirm, previous: Option<Confirm>, warning: String) -> bool {
-        if !self.job_running() || previous == Some(what) { return true; }
+        if self.running_job().is_none() || previous == Some(what) { return true; }
         self.confirm = Some(what);
         self.set_status(warning);
         false
@@ -621,8 +644,12 @@ mod tests {
         assert!(!app.search_mode);
     }
 
+    fn task(app_id: u32, name: &str) -> Task {
+        Task { app_id, name: name.into(), uninstall: false, startup: vec!["Starting install for X…".into()] }
+    }
+
     fn running() -> Job {
-        Job::new(7, "X".into(), false, vec!["Starting install for X…".into()])
+        Job::new(task(7, "X"))
     }
 
     fn line(s: &str) -> InstallMsg { InstallMsg::Line(s.into()) }
@@ -631,7 +658,8 @@ mod tests {
 
     fn app_with_job() -> App {
         let mut app = app_with(vec![]);
-        app.job = Some(running());
+        app.feed_job(InstallMsg::Started(task(7, "X")));
+        app.popup = Some(7);
         app
     }
 
@@ -705,7 +733,7 @@ mod tests {
     fn esc_hides_a_running_install_and_i_brings_it_back() {
         let mut app = app_with_job();
         assert_eq!(app.popup_key(false), PopupKey::Handled, "other keys don't act behind the popup");
-        assert!(!app.job.as_ref().unwrap().hidden);
+        assert!(app.popup.is_some());
         assert_eq!(app.popup_key(true), PopupKey::Handled);
         assert_eq!(app.popup_key(true), PopupKey::NotOpen, "keys work again");
         assert!(!app.dismiss_finished(), "a running job can't be cleared");
@@ -722,21 +750,38 @@ mod tests {
         assert_eq!(app.popup_key(false), PopupKey::NotOpen);
         assert!(app.show_job(7), "a failure can be looked at");
         assert_eq!(app.popup_key(false), PopupKey::Handled);
-        assert!(app.job.is_none(), "any key closes a finished job");
+        assert!(app.jobs.is_empty(), "any key closes a finished job");
 
-        app.job = Some(running());
-        app.popup_key(true);
+        app.feed_job(InstallMsg::Started(task(7, "X")));
         app.feed_job(InstallMsg::Finished(Ok("X installed.".into())));
         assert!(!app.show_job(7), "nothing to look at: `i` acts on the game again");
         assert!(app.dismiss_finished());
-        assert!(app.job.is_none());
+        assert!(app.jobs.is_empty());
+    }
+
+    #[test]
+    fn a_failure_stays_readable_while_the_next_game_installs() {
+        let mut app = app_with_job();
+        app.popup_key(true);
+        app.feed_job(InstallMsg::Finished(Err("no space".into())));
+        app.feed_job(InstallMsg::Started(task(8, "Y")));
+        assert_eq!(app.running_job().unwrap().name, "Y");
+        assert_eq!(app.popup_key(false), PopupKey::NotOpen, "a queued game opens no popup by itself");
+        assert!(app.show_job(7));
+        assert_eq!(lines(app.popup_job().unwrap()).last(), Some(&"❌ no space"));
+        app.popup_key(false);
+        assert_eq!(app.jobs.len(), 1, "only the failure is gone");
+
+        app.feed_job(InstallMsg::Finished(Err("again".into())));
+        app.feed_job(InstallMsg::Started(task(8, "Y")));
+        assert_eq!(app.jobs.len(), 1, "a retry replaces the failure");
     }
 
     #[test]
     fn quitting_and_playing_ask_twice_only_while_a_job_runs() {
         let mut app = app_with(vec![]);
         assert!(app.confirmed(Confirm::Quit, None, String::new()));
-        app.job = Some(running());
+        app.jobs.push(running());
         assert!(!app.confirmed(Confirm::Quit, None, "sure?".into()));
         assert_eq!(app.status_msg.as_deref(), Some("sure?"));
         let previous = app.confirm.take();

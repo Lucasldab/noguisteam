@@ -25,6 +25,7 @@
 use crate::app::InstallMsg;
 use crate::db::Database;
 use anyhow::{anyhow, Context, Result};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
@@ -137,6 +138,18 @@ pub enum Output<'a> {
     Terminal,
 }
 
+impl Output<'_> {
+    /// Reports something noguisteam does itself.
+    fn note(&self, line: &str) {
+        match self {
+            Output::Popup(tx) => {
+                let _ = tx.send(InstallMsg::Note(line.to_string()));
+            }
+            Output::Terminal => println!("{line}"),
+        }
+    }
+}
+
 /// Restarts the Steam client, reporting progress through the callback.
 pub type Restart = Arc<dyn Fn(&dyn Fn(&str)) + Send + Sync>;
 
@@ -196,6 +209,71 @@ impl StopState {
     }
 }
 
+/// One install or uninstall, waiting or handed to the worker thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub app_id: u32,
+    pub name: String,
+    pub uninstall: bool,
+    /// First lines of its output, before steamcmd says anything.
+    pub startup: Vec<String>,
+}
+
+/// Tasks waiting for the worker thread. One runs at a time: every steamcmd
+/// signs in as the same account and uses the same Steam directory.
+#[derive(Clone, Default)]
+pub struct Queue(Arc<Mutex<QueueState>>);
+
+#[derive(Default)]
+struct QueueState {
+    waiting: VecDeque<Task>,
+    /// A worker thread exists and will look at `waiting` again.
+    active: bool,
+}
+
+impl Queue {
+    /// Adds a task. True when no worker is active, so the caller must start one.
+    fn add(&self, task: Task) -> bool {
+        let mut q = self.0.lock().unwrap();
+        q.waiting.push_back(task);
+        !std::mem::replace(&mut q.active, true)
+    }
+
+    fn take(&self) -> Option<Task> {
+        self.0.lock().unwrap().waiting.pop_front()
+    }
+
+    /// Like `take`, but an empty queue ends the worker. One lock for both, so
+    /// a task added at that moment is never left without a worker.
+    fn take_or_end(&self) -> Option<Task> {
+        let mut q = self.0.lock().unwrap();
+        let next = q.waiting.pop_front();
+        q.active = next.is_some();
+        next
+    }
+
+    /// Takes a waiting task out again; false if it isn't waiting.
+    pub fn remove(&self, app_id: u32) -> bool {
+        let mut q = self.0.lock().unwrap();
+        let before = q.waiting.len();
+        q.waiting.retain(|t| t.app_id != app_id);
+        q.waiting.len() < before
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap().waiting.clear();
+    }
+
+    pub fn active(&self) -> bool {
+        self.0.lock().unwrap().active
+    }
+
+    /// AppIDs of the waiting tasks, next one first.
+    pub fn waiting(&self) -> Vec<u32> {
+        self.0.lock().unwrap().waiting.iter().map(|t| t.app_id).collect()
+    }
+}
+
 /// Shown when steamcmd fails: the usual cause is no cached login yet.
 const LOGIN_HINT: &str = "if steamcmd needs to log in, run `noguisteam login` in a terminal once";
 
@@ -251,9 +329,17 @@ impl Steamcmd {
         self
     }
 
-    /// Runs `op`. Updates `db` for installs and uninstalls when given. The
-    /// client restart happens once steamcmd was started, even when it failed.
+    /// Runs `op` on its own: steamcmd, then the client restart, even when
+    /// steamcmd failed.
     pub fn run(&self, op: Op, db: Option<&Database>, out: Output, stop: &Stop) -> Result<()> {
+        let result = self.run_steamcmd(op, db, &out, stop);
+        self.settle(&|line| out.note(line), stop, || None);
+        result
+    }
+
+    /// The steamcmd part of `op`, without the client restart that must follow.
+    /// Updates `db` for installs and uninstalls when given.
+    fn run_steamcmd(&self, op: Op, db: Option<&Database>, out: &Output, stop: &Stop) -> Result<()> {
         let home = CmdHome::new(self.home.clone());
         home.prepare(&self.steamlib, self.shared_binary.as_deref())?;
         if let Op::Uninstall(app_id) = op {
@@ -270,72 +356,75 @@ impl Steamcmd {
             Op::Login => cmd.arg("+quit"),
         };
 
-        let status = match &out {
+        let status = match out {
             Output::Popup(tx) => run_streaming(cmd, tx, matches!(op, Op::Install(_)).then_some(stop)),
             Output::Terminal => cmd.status(),
         };
-        let result = status
+        status
             .with_context(|| self.launch_error(op))
             .and_then(|status| {
                 if stop.killed() {
                     return Err(anyhow!("stopped — install it again to continue where it left off"));
                 }
                 self.finish(op, &home, status, db)
-            });
-
-        let say = |line: &str| match &out {
-            Output::Popup(tx) => {
-                let _ = tx.send(InstallMsg::Note(line.to_string()));
-            }
-            Output::Terminal => println!("{line}"),
-        };
-        if self.wait_for_game(&say, stop) {
-            (self.restart)(&say);
-        }
-        result
+            })
     }
 
-    /// Restarting the client would close a game being played, so wait until it
-    /// ends. False if noguisteam is quitting and the game is still running.
-    fn wait_for_game(&self, say: &dyn Fn(&str), stop: &Stop) -> bool {
-        if !(self.playing)() {
-            return true;
-        }
-        say("🎮 Waiting for your game to end before restarting Steam…");
-        while (self.playing)() {
-            if stop.requested() {
-                say("⚠️  Steam was not restarted: restart it after your game to get back online.");
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        true
-    }
-
-    /// Runs an install or uninstall on its own thread, then sends
-    /// `InstallMsg::Finished` with "<name> installed." / "<name> uninstalled."
-    /// or the error. Opens its own database connection from `db_path`.
-    pub fn spawn(&self, op: Op, name: String, db_path: PathBuf, tx: Sender<InstallMsg>, stop: Stop) {
-        let this = self.clone();
-        std::thread::spawn(move || {
-            let db = match Database::open(&db_path) {
-                Ok(d) => d,
-                Err(e) => {
-                    let _ = tx.send(InstallMsg::Finished(Err(format!("failed to open DB: {e}"))));
-                    return;
+    /// Once steamcmd is done: restart the client. That would close a game being
+    /// played, so wait until it ends; a task from `more` ends the wait instead
+    /// and is returned, as the restart can then happen after it.
+    fn settle(&self, say: &dyn Fn(&str), stop: &Stop, more: impl Fn() -> Option<Task>) -> Option<Task> {
+        if (self.playing)() {
+            say("🎮 Waiting for your game to end before restarting Steam…");
+            while (self.playing)() {
+                if stop.requested() {
+                    say("⚠️  Steam was not restarted: restart it after your game to get back online.");
+                    return None;
                 }
+                if let Some(task) = more() {
+                    return Some(task);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+        (self.restart)(say);
+        None
+    }
+
+    /// Runs `task` in the background, after the ones already waiting. Returns
+    /// true if nothing was going on, so it starts now.
+    pub fn enqueue(&self, task: Task, queue: &Queue, db_path: PathBuf, tx: Sender<InstallMsg>, stop: Stop) -> bool {
+        let idle = queue.add(task);
+        if idle {
+            let (this, queue) = (self.clone(), queue.clone());
+            std::thread::spawn(move || this.work(&queue, &db_path, &tx, &stop));
+        }
+        idle
+    }
+
+    /// The worker thread: each task sends `Started`, its output, then
+    /// `Finished` with "<name> installed." / "<name> uninstalled." or the
+    /// error. The client is restarted once, after the last task.
+    fn work(&self, queue: &Queue, db_path: &Path, tx: &Sender<InstallMsg>, stop: &Stop) {
+        let out = Output::Popup(tx);
+        let mut next = queue.take_or_end();
+        while let Some(task) = next {
+            let _ = tx.send(InstallMsg::Started(task.clone()));
+            let (op, done) = if task.uninstall {
+                (Op::Uninstall(task.app_id), "uninstalled")
+            } else {
+                (Op::Install(task.app_id), "installed")
             };
-            let done = match op {
-                Op::Install(_) => "installed",
-                Op::Uninstall(_) => "uninstalled",
-                Op::Login => "logged in",
-            };
-            let result = this
-                .run(op, Some(&db), Output::Popup(&tx), &stop)
-                .map(|_| format!("{name} {done}."))
+            let result = Database::open(db_path)
+                .context("failed to open DB")
+                .and_then(|db| self.run_steamcmd(op, Some(&db), &out, stop))
+                .map(|_| format!("{} {done}.", task.name))
                 .map_err(|e| e.to_string());
+            next = queue.take()
+                .or_else(|| self.settle(&|line| out.note(line), stop, || queue.take()));
             let _ = tx.send(InstallMsg::Finished(result));
-        });
+            next = next.or_else(|| queue.take_or_end());
+        }
     }
 
     /// After steamcmd exited: check the status and bring the library and
@@ -699,7 +788,7 @@ mod tests {
         let db_path = f.dir.join("games.db");
         let (tx, rx) = mpsc::channel();
         f.steamcmd
-            .spawn(Op::Install(42), "Portal".into(), db_path.clone(), tx, Stop::default());
+            .enqueue(task(42, "Portal"), &Queue::default(), db_path.clone(), tx, Stop::default());
         let finished = rx
             .iter()
             .find_map(|m| match m {
@@ -724,6 +813,70 @@ mod tests {
         assert_eq!(lines(&rx), ["Removing app", "ERROR! no manifest"]);
     }
 
+    fn task(app_id: u32, name: &str) -> Task {
+        Task { app_id, name: name.into(), uninstall: false, startup: vec![] }
+    }
+
+    /// Everything the worker sends until it ends, as "started X" / result.
+    fn story(rx: mpsc::Receiver<InstallMsg>) -> Vec<String> {
+        rx.iter()
+            .filter_map(|m| match m {
+                InstallMsg::Started(t) => Some(format!("started {}", t.name)),
+                InstallMsg::Note(n) => Some(n),
+                InstallMsg::Finished(Ok(s)) => Some(s),
+                InstallMsg::Finished(Err(_)) => Some("failed".into()),
+                InstallMsg::Line(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn queued_tasks_run_in_order_with_one_restart_and_survive_a_failure() {
+        let f = fixture("queue", 0);
+        let (tx, rx) = mpsc::channel();
+        let queue = Queue::default();
+        // Filled before the worker looks, so the order is not up to timing.
+        // The fake only writes a manifest for 42: installing 7 fails.
+        assert!(queue.add(task(7, "Broken")));
+        assert!(!queue.add(task(42, "Portal")));
+        assert!(!queue.add(task(8, "Changed My Mind")));
+        assert!(!queue.add(Task { uninstall: true, ..task(9, "Old") }));
+        assert!(queue.remove(8));
+        assert!(!queue.remove(8));
+        assert_eq!(queue.waiting(), [7, 42, 9]);
+        f.steamcmd.work(&queue, &f.dir.join("games.db"), &tx, &Stop::default());
+        drop(tx);
+        assert_eq!(story(rx), [
+            "started Broken", "failed",
+            "started Portal", "Portal installed.",
+            "started Old", "restarted", "Old uninstalled.",
+        ]);
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+        assert!(!queue.active());
+        assert!(queue.add(task(1, "Later")), "the next one needs a new worker");
+    }
+
+    #[test]
+    fn a_task_queued_while_waiting_for_a_game_starts_right_away() {
+        let mut f = fixture("queue-playing", 0);
+        let queue = Queue::default();
+        queue.add(task(42, "Portal"));
+        let (checks, later) = (AtomicUsize::new(0), queue.clone());
+        // The game runs through the first wait, and is over after the second task.
+        f.steamcmd.playing = Arc::new(move || match checks.fetch_add(1, Ordering::SeqCst) {
+            0 => true,
+            1 => { later.add(task(42, "Second")); true }
+            _ => false,
+        });
+        let (tx, rx) = mpsc::channel();
+        f.steamcmd.work(&queue, &f.dir.join("games.db"), &tx, &Stop::default());
+        drop(tx);
+        let story = story(rx);
+        assert!(story[1].contains("Waiting for your game"));
+        assert_eq!(story[2..], ["Portal installed.", "started Second", "restarted", "Second installed."]);
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn stopping_an_install_ends_steamcmd_and_still_restarts_the_client() {
         let mut f = fixture("stop", 0);
@@ -734,7 +887,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let stop = Stop::default();
         let begun = std::time::Instant::now();
-        f.steamcmd.spawn(Op::Install(42), "Portal".into(), f.dir.join("games.db"), tx, stop.clone());
+        f.steamcmd.enqueue(task(42, "Portal"), &Queue::default(), f.dir.join("games.db"), tx, stop.clone());
+        assert!(matches!(rx.recv(), Ok(InstallMsg::Started(_))));
         assert!(matches!(rx.recv(), Ok(InstallMsg::Line(l)) if l == "started"));
         stop.request();
         let end = rx.iter().find_map(|m| match m {

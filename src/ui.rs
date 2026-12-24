@@ -144,7 +144,7 @@ pub fn draw(f: &mut Frame, app: &App, covers: &mut ImageRenderer) {
         .constraints([
             Constraint::Length(3),
             Constraint::Min(0),
-            Constraint::Length(if app.job.is_some() { 3 } else { 2 }),
+            Constraint::Length(if app.jobs.is_empty() { 2 } else { 3 }),
         ])
         .split(area);
 
@@ -158,7 +158,7 @@ pub fn draw(f: &mut Frame, app: &App, covers: &mut ImageRenderer) {
 
     draw_status(f, app, root[2]);
 
-    if let Some(job) = app.job.as_ref().filter(|j| !j.hidden) {
+    if let Some(job) = app.popup_job() {
         draw_install_popup(f, job, area);
     }
     if app.show_help {
@@ -192,21 +192,39 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Line::from(Span::styled(format!(" {msg}"), Style::default().fg(ok()))),
         Line::from(Span::styled(keybinds, Style::default().fg(dim()))),
     ];
-    if let Some(job) = &app.job { lines.insert(1, job_line(job)); }
+    if let Some(line) = jobs_line(&app.jobs, app.queue.waiting().len()) { lines.insert(1, line); }
     f.render_widget(Paragraph::new(lines), area);
+}
+
+/// The running job and what waits behind it, else how the finished ones ended.
+fn jobs_line(jobs: &[Job], queued: usize) -> Option<Line<'static>> {
+    let last = jobs.last()?;
+    let failed: Vec<&Job> = jobs.iter().filter(|j| j.success == Some(false)).collect();
+    if last.running() {
+        let mut line = job_line(last);
+        if queued > 0 {
+            line.push_span(Span::styled(format!("  ·  {queued} queued"), Style::default().fg(dim())));
+        }
+        if !failed.is_empty() {
+            line.push_span(Span::styled(format!("  ·  {} failed", failed.len()), Style::default().fg(err())));
+        }
+        return Some(line);
+    }
+    let name = |j: &Job| shorten(&j.name, 30);
+    let worked = jobs.len() - failed.len();
+    let (text, color) = match failed.as_slice() {
+        [] if worked == 1 => (format!("✅ {} {}", name(last), if last.uninstall { "uninstalled" } else { "installed" }), ok()),
+        []                => (format!("✅ all {worked} done"), ok()),
+        [one]             => (format!("❌ {} failed  ·  i on it in the Library shows why", name(one)), err()),
+        many              => (format!("❌ {} failed  ·  i on one in the Library shows why", many.len()), err()),
+    };
+    Some(Line::from(Span::styled(format!(" {text}  ·  Esc clears"), Style::default().fg(color))))
 }
 
 /// ` ⇣ Cursemark  ━━━━━━━━━━━━────────  58%  downloading  2.1 GB / 3.6 GB`
 fn job_line(job: &Job) -> Line<'static> {
     const BAR: usize = 20;
     let name = shorten(&job.name, 30);
-    match job.success {
-        Some(true)  => return Line::from(Span::styled(
-            format!(" ✅ {name} {}  ·  Esc clears", if job.uninstall { "uninstalled" } else { "installed" }), Style::default().fg(ok()))),
-        Some(false) => return Line::from(Span::styled(
-            format!(" ❌ {name} failed  ·  i on it in the Library shows why  ·  Esc clears"), Style::default().fg(err()))),
-        None => {}
-    }
     let mut spans = vec![Span::styled(
         format!(" {} {name}  ", if job.uninstall { "✕" } else { "⇣" }),
         Style::default().fg(accent()).add_modifier(Modifier::BOLD),
@@ -287,13 +305,18 @@ fn draw_game_list(f: &mut Frame, app: &App, area: Rect) {
     draw_search_box(f, &app.search, app.search_mode, inner[0]);
 
     // Game list
+    let waiting = app.queue.waiting();
     let items: Vec<ListItem> = app.filtered.iter().map(|&i| {
         let g = &app.games[i];
-        let installing = app.job.as_ref().filter(|j| j.app_id == g.app_id && j.running() && !j.uninstall);
-        let (icon, icon_color) = match installing {
-            Some(_)             => ("⇣ ", accent()),
-            None if g.installed => ("● ", ok()),
-            None                => ("○ ", dim()),
+        let job        = app.jobs.iter().find(|j| j.app_id == g.app_id);
+        let installing = job.filter(|j| j.running() && !j.uninstall);
+        let queued     = waiting.iter().position(|&id| id == g.app_id);
+        let (icon, icon_color) = match job {
+            _ if queued.is_some()                 => ("⋯ ", accent()),
+            _ if installing.is_some()             => ("⇣ ", accent()),
+            Some(j) if j.success == Some(false)   => ("✕ ", err()),
+            _ if g.installed                      => ("● ", ok()),
+            _                                     => ("○ ", dim()),
         };
         let mut spans = vec![
             Span::styled(icon, Style::default().fg(icon_color)),
@@ -301,6 +324,9 @@ fn draw_game_list(f: &mut Frame, app: &App, area: Rect) {
         ];
         if let Some(pct) = installing.and_then(|j| j.progress.as_ref()?.percent()) {
             spans.push(Span::styled(format!("  {pct}%"), Style::default().fg(accent())));
+        }
+        if let Some(place) = queued {
+            spans.push(Span::styled(format!("  queued {}", place + 1), Style::default().fg(dim())));
         }
         ListItem::new(Line::from(spans))
     }).collect();
@@ -621,8 +647,8 @@ const HELP: &[(&str, &str)] = &[
     ("j / k  ↓ / ↑", "move"),
     ("/", "search as you type (Enter or Esc to stop)"),
     ("Esc", "clear the search and the status message"),
-    ("i", "install the selected game, or show its running install"),
-    ("u", "uninstall the selected game"),
+    ("i", "install (queued if one is running), or show its output"),
+    ("u", "uninstall, or take it out of the queue"),
     ("p", "play (launches through Steam)"),
     ("l", "sync the library from Steam"),
     ("#", "Wishlist"),
@@ -886,9 +912,13 @@ fn time_left(end: u64, now: u64) -> String {
 mod tests {
     use super::*;
 
+    fn test_job(app_id: u32, name: &str, startup: Vec<String>) -> Job {
+        Job::new(crate::steamcmd::Task { app_id, name: name.into(), uninstall: false, startup })
+    }
+
     #[test]
     fn the_progress_line_follows_the_install() {
-        let mut job = Job::new(7, "X".into(), false, vec![]);
+        let mut job = test_job(7, "X", vec![]);
         assert_eq!(job_line(&job).to_string(), " ⇣ X  signing in to steamcmd…");
         let mut at = |s: &str| {
             job.feed(crate::app::InstallMsg::Line(format!("Update state (0x61) {s}")));
@@ -899,14 +929,29 @@ mod tests {
         assert!(line.starts_with(" ⇣ X  ━━━━━━━━━━──────────  50%  downloading  "), "{line}");
         assert_eq!(at("unknown, progress: 0.00 (0 / 0)"), " ⇣ X  finishing…");
         job.feed(crate::app::InstallMsg::Finished(Err("no space".into())));
-        assert!(job_line(&job).to_string().contains("X failed"));
+        assert!(jobs_line(&[job], 0).unwrap().to_string().contains("X failed"));
+    }
+
+    #[test]
+    fn the_line_counts_the_queue_and_sums_up_at_the_end() {
+        use crate::app::InstallMsg::Finished;
+        let text = |jobs: &[Job], queued| jobs_line(jobs, queued).unwrap().to_string();
+        assert!(jobs_line(&[], 0).is_none());
+        let (mut a, mut b) = (test_job(1, "A", vec![]), test_job(2, "B", vec![]));
+        assert!(text(std::slice::from_ref(&a), 2).ends_with("  ·  2 queued"));
+        a.feed(Finished(Err("no space".into())));
+        assert!(text(&[a.clone(), b.clone()], 0).ends_with("  ·  1 failed"));
+        b.feed(Finished(Ok("B installed.".into())));
+        assert_eq!(text(std::slice::from_ref(&b), 0), " ✅ B installed  ·  Esc clears");
+        assert!(text(&[b.clone(), b.clone()], 0).contains("all 2 done"));
+        assert!(text(&[a, b], 0).contains("A failed"), "a later success doesn't hide it");
     }
 
     #[test]
     fn the_popup_always_shows_the_newest_line() {
         let mut output: Vec<String> = (0..30).map(|i| format!("{i} {}", "long words here ".repeat(12))).collect();
         output.push("newest".into());
-        let mut job = Job::new(7, "X".into(), false, output);
+        let mut job = test_job(7, "X", output);
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         term.draw(|f| draw_install_popup(f, &job, f.area())).unwrap();
         assert!(term.backend().to_string().contains("newest"));

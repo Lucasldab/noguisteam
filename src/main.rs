@@ -8,14 +8,14 @@ mod steam;
 mod steamcmd;
 mod ui;
 
-use app::{App, Confirm, InstallMsg, Job, PopupKey, Tab, WishlistEntry, WishlistFilter, WishlistSort};
+use app::{App, Confirm, InstallMsg, PopupKey, Tab, WishlistEntry, WishlistFilter, WishlistSort};
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use db::Database;
-use steamcmd::{Op, Steamcmd, Stop};
+use steamcmd::{Steamcmd, Stop, Task};
 use cover::ImageRenderer;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
@@ -143,23 +143,28 @@ fn main() -> anyhow::Result<()> {
     if let Err(e) = result {
         eprintln!("Error: {}", e);
     }
-    if let Some(job) = app.job.filter(Job::running) {
-        wind_down(&job, &installs);
+    if app.queue.active() {
+        wind_down(&app, &installs);
     }
     Ok(())
 }
 
-/// Quit while a job runs: an install stops (it resumes next time), an
-/// uninstall finishes, and Steam comes back before the shell does.
-fn wind_down(job: &Job, installs: &Installs) {
-    println!("{} {}…", if job.uninstall { "Finishing the uninstall of" } else { "Stopping the install of" }, job.name);
+/// Quit while a job runs: the queue is dropped, an install stops (it resumes
+/// next time), an uninstall finishes, and Steam comes back before the shell does.
+fn wind_down(app: &App, installs: &Installs) {
+    println!("Finishing up…");
+    app.queue.clear();
     installs.stop.request();
-    for msg in &installs.rx {
-        match msg {
-            InstallMsg::Line(_)             => {}
-            InstallMsg::Note(note)          => println!("{note}"),
-            InstallMsg::Finished(Ok(done))  => { println!("{done}"); break; }
-            InstallMsg::Finished(Err(why))  => { println!("{}: {why}", job.name); break; }
+    let mut name = app.running_job().map(|j| j.name.clone()).unwrap_or_default();
+    loop {
+        match installs.rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(InstallMsg::Started(task))       => name = task.name,
+            Ok(InstallMsg::Line(_))             => {}
+            Ok(InstallMsg::Note(note))          => println!("{note}"),
+            Ok(InstallMsg::Finished(Ok(done)))  => println!("{done}"),
+            Ok(InstallMsg::Finished(Err(why)))  => println!("{name}: {why}"),
+            Err(_) if !app.queue.active()       => break,
+            Err(_)                              => {}
         }
     }
 }
@@ -278,7 +283,7 @@ fn run(
             }
             let quit = matches!(key.code, KeyCode::Char('q' | 'Q')) && !app.search_mode;
             // `q` still works in the popup of a running job.
-            if !(quit && app.job_running())
+            if !(quit && app.running_job().is_some())
                 && app.popup_key(key.code == KeyCode::Esc) == PopupKey::Handled
             {
                 continue;
@@ -292,9 +297,13 @@ fn run(
             }
             match key.code {
                 _ if quit => {
-                    let warning = match &app.job {
-                        Some(j) if !j.uninstall => format!("{} is still installing — q again stops it and quits (it resumes when you install it again).", j.name),
-                        Some(j)                 => format!("{} is still uninstalling — q again quits once it is done.", j.name),
+                    let queued = match app.queue.waiting().len() {
+                        0 => String::new(),
+                        n => format!(" and drops the {n} queued"),
+                    };
+                    let warning = match app.running_job() {
+                        Some(j) if !j.uninstall => format!("{} is still installing — q again stops it{queued} (it resumes when you install it again).", j.name),
+                        Some(j)                 => format!("{} is still uninstalling — q again quits once it is done{queued}.", j.name),
                         None                    => String::new(),
                     };
                     app.should_quit = app.confirmed(Confirm::Quit, previous, warning);
@@ -358,7 +367,11 @@ fn handle_library(
         }
         KeyCode::Char('i') | KeyCode::Char('I') => {
             if let Some(game) = app.selected_game().cloned() {
-                if app.show_job(game.app_id) || job_in_the_way(app) {
+                if app.show_job(game.app_id) {
+                    return;
+                }
+                if app.queue.waiting().contains(&game.app_id) {
+                    app.set_status(format!("{} is already queued — u takes it out.", game.name));
                     return;
                 }
                 if game.installed {
@@ -379,14 +392,17 @@ fn handle_library(
                     }
                 }
 
-                app.job = Some(Job::new(app_id, game.name.clone(), false, startup));
-                Steamcmd::from_config(config)
-                    .spawn(Op::Install(app_id), game.name, db_path.to_path_buf(), installs.tx.clone(), installs.stop.clone());
+                start(app, config, db_path, installs, Task { app_id, name: game.name, uninstall: false, startup });
             }
         }
         KeyCode::Char('u') | KeyCode::Char('U') => {
             if let Some(game) = app.selected_game().cloned() {
-                if job_in_the_way(app) {
+                if app.queue.remove(game.app_id) {
+                    app.set_status(format!("Took {} out of the queue.", game.name));
+                    return;
+                }
+                if app.running_job().is_some_and(|j| j.app_id == game.app_id) {
+                    app.show_job(game.app_id);
                     return;
                 }
                 if !game.installed {
@@ -395,9 +411,7 @@ fn handle_library(
                 }
                 let app_id = game.app_id;
                 let startup = vec![format!("Uninstalling {} via steamcmd…", game.name)];
-                app.job = Some(Job::new(app_id, game.name.clone(), true, startup));
-                Steamcmd::from_config(config)
-                    .spawn(Op::Uninstall(app_id), game.name, db_path.to_path_buf(), installs.tx.clone(), installs.stop.clone());
+                start(app, config, db_path, installs, Task { app_id, name: game.name, uninstall: true, startup });
             }
         }
         KeyCode::Char('p') | KeyCode::Char('P') => {
@@ -561,11 +575,18 @@ fn spawn_wishlist_fetch(
     });
 }
 
-/// Says so if another install or uninstall is still running.
-fn job_in_the_way(app: &mut App) -> bool {
-    let Some(name) = app.job.as_ref().filter(|j| j.running()).map(|j| j.name.clone()) else { return false };
-    app.set_status(format!("Still busy with {name} — one install or uninstall at a time."));
-    true
+/// Starts an install or uninstall with its popup open, or queues it quietly
+/// if another one is running.
+fn start(app: &mut App, config: &steam::SteamConfig, db_path: &Path, installs: &Installs, task: Task) {
+    let (app_id, name) = (task.app_id, task.name.clone());
+    app.forget_job(app_id);
+    let starts_now = Steamcmd::from_config(config)
+        .enqueue(task, &app.queue, db_path.to_path_buf(), installs.tx.clone(), installs.stop.clone());
+    if starts_now {
+        app.popup = Some(app_id);
+    } else {
+        app.set_status(format!("Queued {name} — u takes it out."));
+    }
 }
 
 fn show_wishlist_url(app: &mut App) {
