@@ -84,6 +84,8 @@ noguisteam login    # cache the steamcmd login (once, or when it expires)
 ### Library
 
 * `↑` / `↓` or `k` / `j` — navigate
+* `gg` / `G` — jump to the top / bottom
+* `Ctrl+d` / `Ctrl+u` — half a screen down / up
 * `/` — incremental search (Esc to clear)
 * `i` — install selected game; on a game being installed, show its output again
 * `u` — uninstall selected game, or take it out of the queue
@@ -102,6 +104,8 @@ noguisteam login    # cache the steamcmd login (once, or when it expires)
 * `s` — cycle sort (Best Deal → Discount → Price)
 * `o` — open store page in browser
 * `↑` / `↓` or `k` / `j` — navigate
+* `gg` / `G` — jump to the top / bottom
+* `Ctrl+d` / `Ctrl+u` — half a screen down / up
 
 The selected game's cover, screenshots, tags and short description are shown beside the
 list, or below it in a narrow window.

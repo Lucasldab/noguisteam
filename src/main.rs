@@ -10,7 +10,7 @@ mod ui;
 
 use app::{App, Confirm, InstallMsg, PopupKey, Tab, WishlistEntry, WishlistFilter, WishlistSort};
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -276,12 +276,14 @@ fn run(
         dirty = !matches!(ev, Event::Mouse(_)); // nothing reacts to the mouse
         if let Event::Key(key) = ev {
             let previous = app.confirm.take();
+            let after_g  = std::mem::take(&mut app.pending_g);
             // Help popup: any key closes it.
             if app.show_help {
                 app.show_help = false;
                 continue;
             }
-            let quit = matches!(key.code, KeyCode::Char('q' | 'Q')) && !app.search_mode;
+            let quit = matches!(key.code, KeyCode::Char('q' | 'Q')) && !app.search_mode
+                && !key.modifiers.contains(KeyModifiers::CONTROL);
             // `q` still works in the popup of a running job.
             if !(quit && app.running_job().is_some())
                 && app.popup_key(key.code == KeyCode::Esc) == PopupKey::Handled
@@ -295,6 +297,7 @@ fn run(
                 app.show_help = true;
                 continue;
             }
+            if navigate(key, after_g, app) { continue; }
             match key.code {
                 _ if quit => {
                     let queued = match app.queue.waiting().len() {
@@ -331,6 +334,31 @@ fn run(
     Ok(())
 }
 
+/// Moves the selection of the open tab's list; true when the key is used up.
+/// Ctrl with any other letter is used up too, so Ctrl+U can never uninstall.
+fn navigate(key: crossterm::event::KeyEvent, after_g: bool, app: &mut App) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char(_));
+    if app.search_mode { return ctrl; }
+
+    let half = (app.scroll().get().height / 2).max(1);
+    let row  = app.selected_row();
+    let target = match key.code {
+        KeyCode::Char('d') if ctrl        => row + half,
+        KeyCode::Char('u') if ctrl        => row.saturating_sub(half),
+        _ if ctrl                         => return true,
+        KeyCode::Up   | KeyCode::Char('k') => row.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => row + 1,
+        KeyCode::Char('g') if after_g     => 0,
+        KeyCode::Char('g')                => { app.pending_g = true; return true; }
+        KeyCode::Char('G')                => usize::MAX,
+        _                                 => return false,
+    };
+    if app.select_row(target) && app.active_tab == Tab::Wishlist {
+        show_wishlist_url(app);
+    }
+    true
+}
+
 // ─────────────────────────────────────────────
 // Library key handling
 // ─────────────────────────────────────────────
@@ -348,20 +376,14 @@ fn handle_library(
     if app.search_mode {
         match key.code {
             KeyCode::Esc | KeyCode::Enter => { app.search_mode = false; }
-            KeyCode::Backspace => { app.search.pop(); app.apply_filter(); }
-            KeyCode::Char(c)   => { app.search.push(c); app.apply_filter(); }
+            KeyCode::Backspace => { app.search.pop(); app.search_library(); }
+            KeyCode::Char(c)   => { app.search.push(c); app.search_library(); }
             _ => {}
         }
         return;
     }
 
     match key.code {
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.move_up();
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            app.move_down();
-        }
         KeyCode::Char('/') => {
             app.search_mode = true;
         }
@@ -440,7 +462,7 @@ fn handle_library(
             });
         }
         KeyCode::Esc => {
-            if !app.search.is_empty() { app.search.clear(); app.apply_filter(); }
+            if !app.search.is_empty() { app.search.clear(); app.search_library(); }
             app.clear_status();
         }
         _ => {}
@@ -469,18 +491,6 @@ fn handle_wishlist(
     }
 
     match key.code {
-        KeyCode::Up   | KeyCode::Char('k') => {
-            if app.wishlist_sel > 0 {
-                app.select_wish(app.wishlist_sel - 1);
-                show_wishlist_url(app);
-            }
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if app.wishlist_sel + 1 < app.wishlist_view.len() {
-                app.select_wish(app.wishlist_sel + 1);
-                show_wishlist_url(app);
-            }
-        }
         KeyCode::Char('s') | KeyCode::Char('S') => {
             app.wishlist_sort = match app.wishlist_sort {
                 WishlistSort::Deal     => WishlistSort::Discount,
@@ -627,5 +637,88 @@ mod tests {
         assert!(!no_client_attached("1\n"));
         assert!(!no_client_attached("2"));
         assert!(!no_client_attached(""), "unknown: query as before");
+    }
+
+    use crossterm::event::KeyEvent;
+
+    /// A library of `n` games, drawn in a list `height` rows high.
+    fn library(n: u32, height: usize) -> App {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let mut app = App::new(&db, PathBuf::new()).unwrap();
+        app.games = (0..n).map(app::test_game).collect();
+        app.apply_filter();
+        app.library_scroll.set(app::Scroll { offset: 0, height });
+        app
+    }
+
+    fn press(app: &mut App, keys: &str) -> bool {
+        press_with(app, keys, KeyModifiers::NONE)
+    }
+
+    fn press_with(app: &mut App, keys: &str, modifiers: KeyModifiers) -> bool {
+        let mut used = false;
+        for c in keys.chars() {
+            let after_g = std::mem::take(&mut app.pending_g);
+            used = navigate(KeyEvent::new(KeyCode::Char(c), modifiers), after_g, app);
+        }
+        used
+    }
+
+    #[test]
+    fn gg_and_shift_g_jump_to_the_ends() {
+        let mut app = library(50, 10);
+        press(&mut app, "G");
+        assert_eq!(app.selected, 49);
+        press(&mut app, "g");
+        assert_eq!(app.selected, 49, "one g only waits for the second");
+        press(&mut app, "g");
+        assert_eq!(app.selected, 0);
+        press(&mut app, "jgjg");
+        assert_eq!(app.selected, 2, "another key in between cancels the g");
+    }
+
+    #[test]
+    fn ctrl_d_and_ctrl_u_move_half_a_screen() {
+        let mut app = library(12, 10);
+        assert!(press_with(&mut app, "d", KeyModifiers::CONTROL));
+        assert_eq!(app.selected, 5);
+        press_with(&mut app, "dd", KeyModifiers::CONTROL);
+        assert_eq!(app.selected, 11);
+        assert!(press_with(&mut app, "u", KeyModifiers::CONTROL), "must not reach u = uninstall");
+        assert_eq!(app.selected, 6);
+        press_with(&mut app, "uu", KeyModifiers::CONTROL);
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn ctrl_with_a_letter_never_runs_that_letter() {
+        let mut app = library(5, 10);
+        for c in ["i", "l", "p", "g", "j"] {
+            assert!(press_with(&mut app, c, KeyModifiers::CONTROL), "Ctrl+{c}");
+        }
+        assert_eq!(app.selected, 0);
+        assert!(!press(&mut app, "u"), "a plain letter still gets through");
+        app.search_mode = true;
+        assert!(press_with(&mut app, "d", KeyModifiers::CONTROL), "nor types it");
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn letters_still_type_in_the_search_box() {
+        let mut app = library(5, 10);
+        app.search_mode = true;
+        assert!(!press(&mut app, "g") && !press(&mut app, "G") && !press(&mut app, "j"));
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn an_empty_list_does_not_move() {
+        let mut app = library(0, 0);
+        for tab in [Tab::Library, Tab::Wishlist, Tab::Stats] {
+            app.active_tab = tab;
+            press(&mut app, "Gggjk");
+            press_with(&mut app, "du", KeyModifiers::CONTROL);
+        }
+        assert_eq!((app.selected, app.wishlist_sel), (0, 0));
     }
 }

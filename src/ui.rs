@@ -1,7 +1,7 @@
 // ui.rs — Ratatui rendering
 
 use crate::cover::ImageRenderer;
-use crate::app::{App, BundleDeal, Job, Tab, WishlistSort};
+use crate::app::{App, BundleDeal, Job, Scroll, Tab, WishlistSort};
 use crate::db::Game;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -373,9 +373,11 @@ fn draw_game_list(f: &mut Frame, app: &App, area: Rect) {
         .highlight_style(Style::default().fg(sel()).add_modifier(Modifier::BOLD))
         .highlight_symbol("▶ ");
 
-    let mut state = ListState::default();
+    let scroll = app.library_scroll.get().fit(app.filtered.len(), inner[1].height.saturating_sub(2).into());
+    let mut state = ListState::default().with_offset(scroll.offset);
     state.select(if app.filtered.is_empty() { None } else { Some(app.selected) });
     f.render_stateful_widget(list, inner[1], &mut state);
+    app.library_scroll.set(Scroll { offset: state.offset(), ..scroll });
 }
 
 fn draw_search_box(f: &mut Frame, search: &str, typing: bool, area: Rect) {
@@ -566,9 +568,12 @@ fn draw_wishlist(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rec
     .row_highlight_style(Style::default().fg(sel()).add_modifier(Modifier::BOLD))
     .highlight_symbol("▶ ");
 
-    let mut state = ratatui::widgets::TableState::default();
+    // Borders and the header row take three lines.
+    let scroll = app.wishlist_scroll.get().fit(app.wishlist_view.len(), area.height.saturating_sub(3).into());
+    let mut state = ratatui::widgets::TableState::default().with_offset(scroll.offset);
     state.select(if app.wishlist_view.is_empty() { None } else { Some(app.wishlist_sel) });
     f.render_stateful_widget(table, area, &mut state);
+    app.wishlist_scroll.set(Scroll { offset: state.offset(), ..scroll });
 }
 
 // ─────────────────────────────────────────────
@@ -675,17 +680,18 @@ const HELP: &[(&str, &str)] = &[
     ("Tab / Shift+Tab", "next / previous tab"),
     ("?", "this help (any key closes it)"),
     ("q", "quit"),
-    ("#", "Library"),
+    ("#", "Library and Wishlist"),
     ("j / k  ↓ / ↑", "move"),
+    ("gg / G", "jump to the top / bottom"),
+    ("Ctrl+d / Ctrl+u", "half a screen down / up"),
     ("/", "search as you type (Enter or Esc to stop)"),
+    ("#", "Library"),
     ("Esc", "clear the search and the status message"),
     ("i", "install (queued if one is running), or show its output"),
     ("u", "uninstall, or take it out of the queue"),
     ("p", "play (launches through Steam)"),
     ("l", "sync the library from Steam"),
     ("#", "Wishlist"),
-    ("j / k  ↓ / ↑", "move"),
-    ("/", "search as you type (Enter or Esc to stop)"),
     ("l", "only games at their lowest Steam price"),
     ("d", "only Steam Deck Verified games"),
     ("] / [", "next / previous screenshot"),
@@ -1040,5 +1046,31 @@ mod tests {
         assert_eq!(time_left(86_399, 0), "23h");
         assert_eq!(time_left(10, 10), "over");
         assert_eq!(time_left(5, 10), "over");
+    }
+
+    fn screen(app: &App, height: u16, draw: fn(&mut Frame, &App, Rect)) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, height)).unwrap();
+        term.draw(|f| draw(f, app, f.area())).unwrap();
+        term.backend().to_string()
+    }
+
+    #[test]
+    fn the_list_only_scrolls_at_its_edges() {
+        let db = crate::db::Database::open(std::path::Path::new(":memory:")).unwrap();
+        let mut app = App::new(&db, std::path::PathBuf::new()).unwrap();
+        app.games = (0..30).map(crate::app::test_game).collect();
+        app.apply_filter();
+        app.selected = 20;
+        let before = screen(&app, 15, draw_game_list);
+        let rows = app.library_scroll.get().height;
+        assert!(before.matches("Game 0").count() == rows && rows > 5, "{before}");
+        app.selected = 18;
+        let after = screen(&app, 15, draw_game_list);
+        assert!(after.contains("▶ ○ Game 018") && after.contains("Game 020"), "{after}");
+
+        app.selected = 29;
+        screen(&app, 15, draw_game_list);
+        let taller = screen(&app, 20, draw_game_list);
+        assert_eq!(taller.matches("Game 0").count(), rows + 5, "no blank rows in a taller window: {taller}");
     }
 }

@@ -4,6 +4,7 @@ use crate::steamcmd::{Queue, Task};
 use crate::db::{Database, Game};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
@@ -299,9 +300,28 @@ impl WishlistEntry {
 // ─────────────────────────────────────────────
 // App state
 // ─────────────────────────────────────────────
+/// Where a list was scrolled to when last drawn, and how many rows it showed.
+#[derive(Clone, Copy, Default)]
+pub struct Scroll {
+    pub offset: usize,
+    pub height: usize,
+}
+
+impl Scroll {
+    /// The same place in a list of `len` rows, now `height` rows high, without
+    /// blank rows below the last one.
+    pub fn fit(self, len: usize, height: usize) -> Self {
+        Self { offset: self.offset.min(len.saturating_sub(height)), height }
+    }
+}
+
 pub struct App {
     // Navigation
     pub active_tab:    Tab,
+    /// `g` was pressed; a second one jumps to the top.
+    pub pending_g:     bool,
+    pub library_scroll:  Cell<Scroll>,
+    pub wishlist_scroll: Cell<Scroll>,
 
     // Library tab
     pub games:         Vec<Game>,
@@ -389,6 +409,9 @@ impl App {
         let count = games.len();
 
         let mut app = Self {
+            pending_g:        false,
+            library_scroll:   Cell::default(),
+            wishlist_scroll:  Cell::default(),
             active_tab:       Tab::Library,
             games,
             filtered:         (0..count).collect(),
@@ -478,24 +501,46 @@ impl App {
         false
     }
 
+    // ── Lists ────────────────────────────────
+
+    /// Scroll position of the open tab's list.
+    pub fn scroll(&self) -> &Cell<Scroll> {
+        match self.active_tab {
+            Tab::Wishlist => &self.wishlist_scroll,
+            _             => &self.library_scroll,
+        }
+    }
+
+    pub fn selected_row(&self) -> usize {
+        match self.active_tab {
+            Tab::Wishlist => self.wishlist_sel,
+            _             => self.selected,
+        }
+    }
+
+    /// Selects a row of the open tab's list, at most the last one; true if
+    /// that is a different row than before.
+    pub fn select_row(&mut self, row: usize) -> bool {
+        let len = match self.active_tab {
+            Tab::Library  => self.filtered.len(),
+            Tab::Wishlist => self.wishlist_view.len(),
+            Tab::Stats    => return false,
+        };
+        let row = row.min(len.saturating_sub(1));
+        if row == self.selected_row() { return false; }
+        match self.active_tab {
+            Tab::Wishlist => self.select_wish(row),
+            _             => self.selected = row,
+        }
+        true
+    }
+
     // ── Library ──────────────────────────────
 
     pub fn selected_game(&self) -> Option<&Game> {
         self.filtered
             .get(self.selected)
             .and_then(|&i| self.games.get(i))
-    }
-
-    pub fn move_up(&mut self) {
-        if self.selected > 0 {
-            self.selected -= 1;
-        }
-    }
-
-    pub fn move_down(&mut self) {
-        if self.selected + 1 < self.filtered.len() {
-            self.selected += 1;
-        }
     }
 
     pub fn apply_filter(&mut self) {
@@ -511,6 +556,12 @@ impl App {
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
         }
+    }
+
+    /// Applies the search as typed and selects the first match.
+    pub fn search_library(&mut self) {
+        self.apply_filter();
+        self.selected = 0;
     }
 
     pub fn reload_games(&mut self, db: &Database) -> Result<()> {
@@ -598,8 +649,34 @@ impl App {
 }
 
 #[cfg(test)]
+pub fn test_game(app_id: u32) -> Game {
+    Game { app_id, name: format!("Game {app_id:03}"), playtime_mins: 0, last_played: 0, installed: false }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searching_the_library_selects_the_first_match() {
+        let mut app = app_with(vec![]);
+        app.games = (0..30).map(test_game).collect();
+        app.apply_filter();
+        app.selected = 25;
+        app.search = "game 01".into();
+        app.search_library();
+        assert_eq!(app.selected_game().unwrap().app_id, 10);
+    }
+
+    #[test]
+    fn reloading_the_library_keeps_the_place() {
+        let mut app = app_with(vec![]);
+        app.games = (0..30).map(test_game).collect();
+        app.apply_filter();
+        app.selected = 25;
+        app.apply_filter();
+        assert_eq!(app.selected, 25);
+    }
 
     /// 100 reviews, regular price 100.
     fn entry(name: &str, pct: u32, low: f64, reviews: u32) -> WishlistEntry {
