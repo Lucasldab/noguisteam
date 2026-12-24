@@ -106,7 +106,7 @@ The selected game's cover, screenshots, tags and short description are shown bes
 list, or below it in a narrow window.
 
 Best Deal ranks by discount, how close the price is to its Steam low, and reviews.
-Each row also shows positive reviews, early access (`EA`), whether there is a native
+Each row also shows the days left in the sale, positive reviews, early access (`EA`), whether there is a native
 Linux build, and the Steam Deck rating. Narrow windows hide some columns.
 
 ---

@@ -388,9 +388,10 @@ fn draw_wishlist(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rec
         WishlistSort::Price    => "Price",
     };
 
-    let sym = currency_symbol(
-        &std::env::var("COUNTRY").unwrap_or_else(|_| "US".into())
-    );
+    let sym = app.wishlist.first().map_or(String::new(), |e| currency_symbol(&e.currency));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
 
     // Narrow windows drop the least useful columns; the price keeps the deal's color.
     let show_deal = area.width >= 105;
@@ -404,6 +405,7 @@ fn draw_wishlist(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rec
     if show_all  { columns.push(("Regular", Constraint::Length(9))); }
     columns.extend([
         ("Discount",  Constraint::Length(8)),
+        ("Ends",      Constraint::Length(4)),
         ("Reviews",   Constraint::Length(7)),
         ("EA",        Constraint::Length(2)),
         ("Linux",     Constraint::Length(5)),
@@ -424,6 +426,7 @@ fn draw_wishlist(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rec
         if show_all  { cells.push(Cell::from(money(e.regular_price)).style(Style::default().fg(dim()))); }
         cells.extend([
             Cell::from(format!("-{}%", e.discount_percent)).style(Style::default().fg(warn())),
+            Cell::from(e.sale_ends.map_or_else(String::new, |end| time_left(end, now))).style(Style::default().fg(dim())),
             review_cell(e.review_pct),
             Cell::from(if e.early_access { "EA" } else { "" }).style(Style::default().fg(warn())),
             Cell::from(if e.linux { "●" } else { "○" }).style(Style::default().fg(if e.linux { ok() } else { dim() })),
@@ -437,7 +440,7 @@ fn draw_wishlist(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rec
     let table = Table::new(rows, columns.iter().map(|(_, width)| *width).collect::<Vec<_>>())
     .header(header)
     .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(border()))
-        .title(wishlist_title(app, sort_label, sym)))
+        .title(wishlist_title(app, sort_label, &sym)))
     .row_highlight_style(Style::default().fg(sel()).add_modifier(Modifier::BOLD))
     .highlight_symbol("▶ ");
 
@@ -695,7 +698,7 @@ fn is_leap(y: u64) -> bool {
 fn deal_color(tag: &str) -> Color {
     if tag.contains("All-Time")   { err()  }
     else if tag.contains("Cross") { Color::LightRed }
-    else if tag.contains("Match") { warn() }
+    else if tag.contains("1-Year") { warn() }
     else                          { ok()   }
 }
 
@@ -799,12 +802,46 @@ fn deck_cell(rating: u8) -> Cell<'static> {
     Cell::from(text).style(Style::default().fg(color))
 }
 
-fn currency_symbol(country: &str) -> &'static str {
-    match country.to_uppercase().as_str() {
-        "BR"       => "R$",
-        "GB"       => "£",
-        "DE" | "FR"=> "€",
-        "AU"       => "A$",
-        _          => "$",
+/// Symbol for an ISO currency code; codes without a familiar one are shown as is.
+fn currency_symbol(code: &str) -> String {
+    match code {
+        "BRL" => "R$",
+        "USD" => "$",
+        "EUR" => "€",
+        "GBP" => "£",
+        "AUD" => "A$",
+        "CAD" => "C$",
+        "JPY" => "¥",
+        ""    => "",
+        other => return format!("{other} "),
+    }.into()
+}
+
+/// Whole days left, or hours on the last day.
+fn time_left(end: u64, now: u64) -> String {
+    match end.saturating_sub(now) {
+        0               => "over".into(),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s               => format!("{}d", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prices_use_the_symbol_of_their_currency() {
+        assert_eq!(currency_symbol("EUR"), "€");
+        assert_eq!(currency_symbol("BRL"), "R$");
+        assert_eq!(currency_symbol("NOK"), "NOK ");
+    }
+
+    #[test]
+    fn time_left_is_in_days_then_hours() {
+        assert_eq!(time_left(11 * 86_400 + 5, 0), "11d");
+        assert_eq!(time_left(86_399, 0), "23h");
+        assert_eq!(time_left(10, 10), "over");
+        assert_eq!(time_left(5, 10), "over");
     }
 }

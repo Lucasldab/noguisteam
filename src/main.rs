@@ -155,14 +155,14 @@ fn run(
     // ── Hydrate wishlist from on-disk cache; auto-refresh if stale (>6h) ──
     const WISHLIST_TTL_SECS: u64 = 6 * 3600;
     if let Some((entries, age)) = db.load_wishlist_cache::<WishlistEntry>() {
-        // A cache from before the preview panel has nothing to show in it.
-        let no_previews = entries.iter().all(|e| e.description.is_empty());
+        // A cache written by an older version lacks what the tab shows now.
+        let old_cache = entries.iter().any(|e| e.currency.is_empty());
         app.set_wishlist(entries);
         let mins = age / 60;
         let label = if mins < 60 { format!("{}m", mins) } else { format!("{}h", mins / 60) };
         app.set_status(format!("Wishlist cached ({} ago — press R to refresh).", label));
 
-        if (age > WISHLIST_TTL_SECS || no_previews) && config.itad_key.is_some() {
+        if (age > WISHLIST_TTL_SECS || old_cache) && config.itad_key.is_some() {
             app.wishlist_loading = true;
             spawn_wishlist_fetch(config, db_path, http, wishlist_tx.clone());
         }
@@ -240,6 +240,10 @@ fn run(
         let ev = event::read()?;
         dirty = !matches!(ev, Event::Mouse(_)); // nothing reacts to the mouse
         if let Event::Key(key) = ev {
+            // A finished install's popup: any key closes it and does nothing else.
+            if app.install_state.dismiss() {
+                continue;
+            }
             // Help popup: any key closes it.
             if app.show_help {
                 app.show_help = false;
@@ -387,10 +391,6 @@ fn handle_library(
         KeyCode::Esc => {
             if !app.search.is_empty() { app.search.clear(); app.apply_filter(); }
             app.clear_status();
-        }
-        // Dismiss install popup on any key
-        _ if matches!(&app.install_state, InstallState::Done { .. }) => {
-            app.install_state = InstallState::Idle;
         }
         _ => {}
     }

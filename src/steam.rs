@@ -351,6 +351,7 @@ pub struct StoreInfo {
     description:  String,
     cover_url:    Option<String>,
     screenshots:  Vec<String>,
+    sale_ends:    Option<u64>,
 }
 #[derive(Deserialize)]
 struct StoreItemsResponse {
@@ -381,6 +382,17 @@ struct StoreItem {
     assets:          StoreAssets,
     #[serde(default)]
     screenshots:     StoreScreenshots,
+    #[serde(default)]
+    best_purchase_option: StorePurchase,
+}
+#[derive(Deserialize, Default)]
+struct StorePurchase {
+    #[serde(default)]
+    active_discounts: Vec<StoreDiscount>,
+}
+#[derive(Deserialize)]
+struct StoreDiscount {
+    discount_end_date: Option<u64>,
 }
 #[derive(Deserialize, Default)]
 struct StoreBasicInfo {
@@ -454,7 +466,9 @@ struct ItadDeal {
 }
 #[derive(Deserialize)]
 struct ItadAmount {
-    amount: f64,
+    amount:   f64,
+    #[serde(default)]
+    currency: String,
 }
 #[derive(Deserialize)]
 struct ItadHistoryLow {
@@ -575,6 +589,8 @@ pub fn fetch_wishlist_sales(
             name,
             current_price:    current,
             regular_price:    best.regular.amount,
+            currency:         best.price.currency.clone(),
+            sale_ends:        info.sale_ends,
             discount_percent: best.cut,
             deal_tag,
             store_low,
@@ -677,6 +693,8 @@ fn parse_store_info(text: &str) -> Result<Vec<(u32, StoreInfo)>> {
                 deck:         i.platforms.steam_deck_compat_category,
                 early_access: i.is_early_access,
                 tag_ids:      i.tagids,
+                sale_ends:    i.best_purchase_option.active_discounts.iter()
+                    .filter_map(|d| d.discount_end_date).min(),
                 description:  i.basic_info.short_description.trim().to_string(),
                 cover_url:    i.assets.header
                     .filter(|_| !i.assets.asset_url_format.is_empty())
@@ -703,7 +721,7 @@ fn classify_deal(
         return "🏆 Cross-Store Low".into();
     }
     if one_year_low.is_some_and(|l| current <= l) {
-        return "🔁 Matching Lowest".into();
+        return "🔁 1-Year Low".into();
     }
     "🏷  On Sale".into()
 }
@@ -752,6 +770,7 @@ mod tests {
             {"appid":5,"name":"Early","is_early_access":true,
              "reviews":{"summary_filtered":{"review_count":200,"percent_positive":66}},
              "platforms":{"windows":true,"steamos_linux":true,"steam_deck_compat_category":3},
+             "best_purchase_option":{"active_discounts":[{"discount_end_date":1799085600}]},
              "tagids":[19,122],"basic_info":{"short_description":"Dig. "},
              "assets":{"asset_url_format":"steam/apps/5/${FILENAME}?t=1","header":"ab/header.jpg"},
              "screenshots":{"all_ages_screenshots":[{"filename":"steam/apps/5/ss_1.jpg?t=1","ordinal":1}]}},
@@ -759,7 +778,7 @@ mod tests {
             {"id":999999999,"success":15,"name":"","appid":0}]}}"#).unwrap();
         assert_eq!(info, [
             (5, StoreInfo { name: "Early".into(), review_pct: Some(66), review_count: 200, linux: true, deck: 3, early_access: true,
-                tag_ids: vec![19, 122], description: "Dig.".into(),
+                sale_ends: Some(1_799_085_600), tag_ids: vec![19, 122], description: "Dig.".into(),
                 cover_url: Some(format!("{STORE_ASSETS}/steam/apps/5/ab/header.jpg?t=1")),
                 screenshots: vec![format!("{STORE_ASSETS}/steam/apps/5/ss_1.600x338.jpg?t=1")] }),
             (6, StoreInfo { name: "Bare".into(), ..Default::default() }),

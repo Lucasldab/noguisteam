@@ -59,6 +59,13 @@ pub enum InstallMsg {
 }
 
 impl InstallState {
+    /// Closes the popup of a finished install. Returns true if there was one.
+    pub fn dismiss(&mut self) -> bool {
+        let done = matches!(self, InstallState::Done { .. });
+        if done { *self = InstallState::Idle; }
+        done
+    }
+
     /// Takes one message from the install thread. Returns true when the
     /// install just succeeded, so the caller can reload the library.
     pub fn feed(&mut self, msg: InstallMsg) -> bool {
@@ -125,6 +132,12 @@ pub struct WishlistEntry {
     pub deck:             u8,
     #[serde(default)]
     pub early_access:     bool,
+    /// ISO code of every price here, e.g. `EUR`.
+    #[serde(default)]
+    pub currency:         String,
+    /// Unix time the discount ends, when Steam says so.
+    #[serde(default)]
+    pub sale_ends:        Option<u64>,
     #[serde(default)]
     pub tags:             Vec<String>,
     #[serde(default)]
@@ -400,6 +413,7 @@ mod tests {
             historical_low: None, url: name.into(), review_pct: Some(reviews), review_count: 100,
             linux: false, deck: 0, early_access: false, tags: vec![],
             description: String::new(), cover_url: None, screenshots: vec![],
+            currency: String::new(), sale_ends: None,
         }
     }
 
@@ -546,6 +560,17 @@ mod tests {
         assert!(s.feed(InstallMsg::Finished(Ok("7 installed.".into()))));
         assert!(matches!(s, InstallState::Done { success: true, .. }));
         assert_eq!(lines(&s).last(), Some(&"✅ 7 installed."));
+    }
+
+    #[test]
+    fn only_a_finished_install_can_be_dismissed() {
+        let mut s = running();
+        assert!(!s.dismiss());
+        assert!(matches!(s, InstallState::Running { .. }));
+        s.feed(InstallMsg::Finished(Ok("7 installed.".into())));
+        assert!(s.dismiss());
+        assert!(matches!(s, InstallState::Idle));
+        assert!(!s.dismiss());
     }
 
     #[test]
