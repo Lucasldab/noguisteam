@@ -6,21 +6,32 @@
 
 use ratatui::{layout::Rect, Frame};
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol, StatefulImage};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+
+/// Decoded images kept in memory.
+const LOADED_MAX: usize = 8;
+
+/// Where to download an image from.
+#[derive(Clone)]
+enum Source {
+    /// The app's header, tried at every place Steam may keep it.
+    Header(u32),
+    Url(String),
+}
 
 pub struct ImageRenderer {
     picker:    Picker,
     cache_dir: PathBuf,
-    /// AppID and protocol of the cover currently on screen.
-    current:   Option<(u32, StatefulProtocol)>,
+    /// Decoded images by cache key: the ones on screen and a few recent ones.
+    loaded:    HashMap<String, StatefulProtocol>,
     client:    reqwest::blocking::Client,
-    /// AppIDs we've already determined have no usable artwork. Avoids
+    /// Keys we've already determined have no usable artwork. Avoids
     /// hammering the CDN every frame for genuinely-missing games.
-    failed:    Arc<Mutex<HashSet<u32>>>,
-    /// AppIDs currently being downloaded in a background worker thread.
-    in_flight: Arc<Mutex<HashSet<u32>>>,
+    failed:    Arc<Mutex<HashSet<String>>>,
+    /// Keys currently being downloaded in a background worker thread.
+    in_flight: Arc<Mutex<HashSet<String>>>,
     /// Set by a worker when its download ends, so the UI knows to redraw.
     finished:  Arc<AtomicBool>,
 }
@@ -32,7 +43,7 @@ impl ImageRenderer {
         Self {
             picker,
             cache_dir,
-            current:   None,
+            loaded:    HashMap::new(),
             client,
             failed:    Arc::new(Mutex::new(HashSet::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -50,21 +61,32 @@ impl ImageRenderer {
     /// If the image isn't cached yet, kicks off a background fetch and draws
     /// nothing; a later frame picks the file up once it exists.
     pub fn render(&mut self, f: &mut Frame, app_id: u32, area: Rect) {
+        self.render_from(f, app_id.to_string(), Source::Header(app_id), area);
+    }
+
+    /// Like `render`, for an image at a known address.
+    pub fn render_url(&mut self, f: &mut Frame, url: &str, area: Rect) {
+        self.render_from(f, url_key(url), Source::Url(url.into()), area);
+    }
+
+    fn render_from(&mut self, f: &mut Frame, key: String, source: Source, area: Rect) {
         if area.width == 0 || area.height == 0 {
             return;
         }
 
-        if self.current.as_ref().map(|(id, _)| *id) != Some(app_id) {
-            self.current = None;
-            let path = self.cache_dir.join(format!("{}.jpg", app_id));
+        if !self.loaded.contains_key(&key) {
+            let path = self.cache_dir.join(format!("{key}.jpg"));
             if !path.exists() {
-                if !self.failed.lock().map(|f| f.contains(&app_id)).unwrap_or(false) {
-                    self.spawn_fetch(app_id, path);
+                if !self.failed.lock().map(|f| f.contains(&key)).unwrap_or(false) {
+                    self.spawn_fetch(key, source, path);
                 }
                 return;
             }
             match image::open(&path) {
-                Ok(img) => self.current = Some((app_id, self.picker.new_resize_protocol(img))),
+                Ok(img) => {
+                    if self.loaded.len() >= LOADED_MAX { self.loaded.clear(); }
+                    self.loaded.insert(key.clone(), self.picker.new_resize_protocol(img));
+                }
                 Err(_) => {
                     // Corrupt cache entry: drop it so a later pass can refetch.
                     let _ = std::fs::remove_file(&path);
@@ -73,26 +95,29 @@ impl ImageRenderer {
             }
         }
 
-        if let Some((_, protocol)) = self.current.as_mut() {
+        if let Some(protocol) = self.loaded.get_mut(&key) {
             f.render_stateful_widget(StatefulImage::default(), area, protocol);
         }
     }
 
-    fn spawn_fetch(&self, app_id: u32, dest: PathBuf) {
+    fn spawn_fetch(&self, key: String, source: Source, dest: PathBuf) {
         {
             let mut g = match self.in_flight.lock() { Ok(g) => g, Err(_) => return };
-            if !g.insert(app_id) { return; } // already fetching
+            if !g.insert(key.clone()) { return; } // already fetching
         }
         let client     = self.client.clone();
         let failed     = Arc::clone(&self.failed);
         let in_flight  = Arc::clone(&self.in_flight);
         let finished   = Arc::clone(&self.finished);
         std::thread::spawn(move || {
-            let ok = fetch_header(&client, app_id, &dest).is_ok();
-            if !ok {
-                if let Ok(mut f) = failed.lock() { f.insert(app_id); }
+            let result = match source {
+                Source::Header(app_id) => fetch_header(&client, app_id, &dest),
+                Source::Url(url)       => try_fetch(&client, &url, &dest),
+            };
+            if result.is_err() {
+                if let Ok(mut f) = failed.lock() { f.insert(key.clone()); }
             }
-            if let Ok(mut g) = in_flight.lock() { g.remove(&app_id); }
+            if let Ok(mut g) = in_flight.lock() { g.remove(&key); }
             finished.store(true, Ordering::Release);
         });
     }
@@ -101,6 +126,17 @@ impl ImageRenderer {
 // ─────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────
+
+/// Cache file name for an image address: its path, without the query, reduced
+/// to characters that are safe in a file name.
+fn url_key(url: &str) -> String {
+    let path = url.split('?').next().unwrap_or(url);
+    let path = path.split_once("/apps/").map_or(path, |(_, rest)| rest);
+    path.trim_end_matches(".jpg")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' })
+        .collect()
+}
 
 fn cache_dir() -> PathBuf {
     let base = std::env::var("XDG_CACHE_HOME")
@@ -182,6 +218,14 @@ fn try_fetch(client: &reqwest::blocking::Client, url: &str, dest: &Path) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_key_is_a_plain_file_name_per_image() {
+        let base = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps";
+        assert_eq!(url_key(&format!("{base}/5/ab12/header.jpg?t=1")), "5-ab12-header");
+        assert_eq!(url_key(&format!("{base}/5/ss_9f.600x338.jpg?t=2")), "5-ss_9f-600x338");
+        assert_eq!(url_key("https://x/apps/../../etc/a.jpg"), "------etc-a");
+    }
 
     #[test]
     fn header_image_is_read_from_appdetails() {

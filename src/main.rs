@@ -155,12 +155,14 @@ fn run(
     // ── Hydrate wishlist from on-disk cache; auto-refresh if stale (>6h) ──
     const WISHLIST_TTL_SECS: u64 = 6 * 3600;
     if let Some((entries, age)) = db.load_wishlist_cache::<WishlistEntry>() {
+        // A cache from before the preview panel has nothing to show in it.
+        let no_previews = entries.iter().all(|e| e.description.is_empty());
         app.set_wishlist(entries);
         let mins = age / 60;
         let label = if mins < 60 { format!("{}m", mins) } else { format!("{}h", mins / 60) };
         app.set_status(format!("Wishlist cached ({} ago — press R to refresh).", label));
 
-        if age > WISHLIST_TTL_SECS && config.itad_key.is_some() {
+        if (age > WISHLIST_TTL_SECS || no_previews) && config.itad_key.is_some() {
             app.wishlist_loading = true;
             spawn_wishlist_fetch(config, db_path, http, wishlist_tx.clone());
         }
@@ -418,13 +420,13 @@ fn handle_wishlist(
     match key.code {
         KeyCode::Up   | KeyCode::Char('k') => {
             if app.wishlist_sel > 0 {
-                app.wishlist_sel -= 1;
+                app.select_wish(app.wishlist_sel - 1);
                 show_wishlist_url(app);
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {
             if app.wishlist_sel + 1 < app.wishlist_view.len() {
-                app.wishlist_sel += 1;
+                app.select_wish(app.wishlist_sel + 1);
                 show_wishlist_url(app);
             }
         }
@@ -446,6 +448,9 @@ fn handle_wishlist(
         KeyCode::Char('d') => {
             app.wishlist_filter.deck_verified = !app.wishlist_filter.deck_verified;
             app.filter_wishlist();
+        }
+        KeyCode::Char(c @ (']' | '[')) => {
+            app.step_screenshot(c == ']');
         }
         KeyCode::Char('m') => {
             app.wishlist_filter.next_price_cap();

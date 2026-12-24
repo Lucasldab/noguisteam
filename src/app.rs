@@ -125,6 +125,14 @@ pub struct WishlistEntry {
     pub deck:             u8,
     #[serde(default)]
     pub early_access:     bool,
+    #[serde(default)]
+    pub tags:             Vec<String>,
+    #[serde(default)]
+    pub description:      String,
+    #[serde(default)]
+    pub cover_url:        Option<String>,
+    #[serde(default)]
+    pub screenshots:      Vec<String>,
 }
 
 impl WishlistEntry {
@@ -170,6 +178,7 @@ pub struct App {
     pub wishlist:      Vec<WishlistEntry>,
     pub wishlist_view: Vec<usize>,   // indices into wishlist that pass the filter
     pub wishlist_sel:  usize,        // index into wishlist_view
+    pub wishlist_shot: usize,        // screenshot shown for the selected game
     pub wishlist_sort: WishlistSort,
     pub wishlist_filter: WishlistFilter,
     pub wishlist_loading: bool,
@@ -244,6 +253,7 @@ impl App {
             wishlist:         Vec::new(),
             wishlist_view:    Vec::new(),
             wishlist_sel:     0,
+            wishlist_shot:    0,
             wishlist_sort:    WishlistSort::Deal,
             wishlist_filter:  WishlistFilter::default(),
             wishlist_loading: false,
@@ -309,6 +319,19 @@ impl App {
             .and_then(|&i| self.wishlist.get(i))
     }
 
+    pub fn select_wish(&mut self, row: usize) {
+        self.wishlist_sel = row;
+        self.wishlist_shot = 0;
+    }
+
+    /// Steps through the selected game's screenshots, wrapping around.
+    pub fn step_screenshot(&mut self, forward: bool) {
+        let n = self.selected_wish().map_or(0, |e| e.screenshots.len());
+        if n > 0 {
+            self.wishlist_shot = (self.wishlist_shot + if forward { 1 } else { n - 1 }) % n;
+        }
+    }
+
     /// Replaces the sales, keeping the same game selected if it is still listed.
     pub fn set_wishlist(&mut self, entries: Vec<WishlistEntry>) {
         let selected = self.selected_wish().map(|e| e.url.clone());
@@ -336,7 +359,7 @@ impl App {
             .filter(|(_, e)| self.wishlist_filter.matches(e))
             .map(|(i, _)| i)
             .collect();
-        self.wishlist_sel = 0;
+        self.select_wish(0);
     }
 
     // ── Tabs ─────────────────────────────────
@@ -375,7 +398,8 @@ mod tests {
             app_id: 0, name: name.into(), current_price: 100.0 - f64::from(pct), regular_price: 100.0,
             discount_percent: pct, deal_tag: String::new(), store_low: Some(low),
             historical_low: None, url: name.into(), review_pct: Some(reviews), review_count: 100,
-            linux: false, deck: 0, early_access: false,
+            linux: false, deck: 0, early_access: false, tags: vec![],
+            description: String::new(), cover_url: None, screenshots: vec![],
         }
     }
 
@@ -453,6 +477,24 @@ mod tests {
         app.set_wishlist(vec![entry("a", 90, 10.0, 90), entry("b", 50, 50.0, 90)]);
         assert_eq!(shown(&app), ["a"]);
         assert_eq!(app.selected_wish().unwrap().name, "a");
+    }
+
+    #[test]
+    fn screenshots_wrap_and_start_over_on_another_game() {
+        let shots = vec!["1".to_string(), "2".into(), "3".into()];
+        let mut app = app_with(vec![
+            WishlistEntry { screenshots: shots, ..entry("a", 90, 10.0, 90) },
+            entry("none", 50, 50.0, 90),
+        ]);
+        app.step_screenshot(false);
+        assert_eq!(app.wishlist_shot, 2);
+        app.step_screenshot(true);
+        assert_eq!(app.wishlist_shot, 0);
+        app.step_screenshot(true);
+        app.select_wish(1);
+        assert_eq!(app.wishlist_shot, 0);
+        app.step_screenshot(true);
+        assert_eq!(app.wishlist_shot, 0);
     }
 
     #[test]

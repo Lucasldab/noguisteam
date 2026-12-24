@@ -347,6 +347,10 @@ pub struct StoreInfo {
     linux:        bool,
     deck:         u8,
     early_access: bool,
+    tag_ids:      Vec<u32>,
+    description:  String,
+    cover_url:    Option<String>,
+    screenshots:  Vec<String>,
 }
 #[derive(Deserialize)]
 struct StoreItemsResponse {
@@ -369,6 +373,49 @@ struct StoreItem {
     platforms:       StorePlatforms,
     #[serde(default)]
     reviews:         StoreReviews,
+    #[serde(default)]
+    tagids:          Vec<u32>,
+    #[serde(default)]
+    basic_info:      StoreBasicInfo,
+    #[serde(default)]
+    assets:          StoreAssets,
+    #[serde(default)]
+    screenshots:     StoreScreenshots,
+}
+#[derive(Deserialize, Default)]
+struct StoreBasicInfo {
+    #[serde(default)]
+    short_description: String,
+}
+#[derive(Deserialize, Default)]
+struct StoreAssets {
+    /// `steam/apps/1/${FILENAME}?t=2`
+    #[serde(default)]
+    asset_url_format: String,
+    header:           Option<String>,
+}
+#[derive(Deserialize, Default)]
+struct StoreScreenshots {
+    #[serde(default)]
+    all_ages_screenshots: Vec<StoreScreenshot>,
+}
+#[derive(Deserialize)]
+struct StoreScreenshot {
+    filename: String,
+}
+#[derive(Deserialize)]
+struct TagListResponse {
+    response: TagList,
+}
+#[derive(Deserialize)]
+struct TagList {
+    #[serde(default)]
+    tags: Vec<StoreTag>,
+}
+#[derive(Deserialize)]
+struct StoreTag {
+    tagid: u32,
+    name:  String,
 }
 #[derive(Deserialize, Default)]
 struct StorePlatforms {
@@ -493,6 +540,7 @@ pub fn fetch_wishlist_sales(
         .collect();
     let store = fetch_store_info(client, &on_sale, &config.country);
     let names = resolve_names(&on_sale, db, &store);
+    let tags = fetch_tag_names(client);
 
     let mut results = Vec::new();
     for item in price_items {
@@ -537,6 +585,10 @@ pub fn fetch_wishlist_sales(
             linux:            info.linux,
             deck:             info.deck,
             early_access:     info.early_access,
+            tags:             info.tag_ids.iter().filter_map(|id| tags.get(id).cloned()).collect(),
+            description:      info.description,
+            cover_url:        info.cover_url,
+            screenshots:      info.screenshots,
         });
     }
 
@@ -578,7 +630,11 @@ fn fetch_store_info(
             let query = serde_json::json!({
                 "ids": chunk.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
                 "context": { "language": "english", "country_code": country },
-                "data_request": { "include_reviews": true, "include_platforms": true, "include_release": true },
+                "data_request": { 
+                    "include_reviews": true, "include_platforms": true, "include_release": true,
+                    "include_basic_info": true, "include_assets": true, "include_screenshots": true,
+                    "include_tag_count": 6,
+                },
             });
             let text = client
                 .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
@@ -591,6 +647,21 @@ fn fetch_store_info(
         .flatten()
         .collect()
 }
+
+/// Names of the store's tags; empty when the lookup fails.
+fn fetch_tag_names(client: &reqwest::blocking::Client) -> std::collections::HashMap<u32, String> {
+    client.get("https://api.steampowered.com/IStoreService/GetTagList/v1/")
+        .query(&[("language", "english")])
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json::<TagListResponse>())
+        .map(|b| b.response.tags.into_iter().map(|t| (t.tagid, t.name)).collect())
+        .unwrap_or_default()
+}
+
+const STORE_ASSETS: &str = "https://shared.akamai.steamstatic.com/store_item_assets";
+/// Screenshots kept per game.
+const SCREENSHOTS: usize = 5;
 
 fn parse_store_info(text: &str) -> Result<Vec<(u32, StoreInfo)>> {
     let body: StoreItemsResponse = serde_json::from_str(text)?;
@@ -605,6 +676,15 @@ fn parse_store_info(text: &str) -> Result<Vec<(u32, StoreInfo)>> {
                 linux:        i.platforms.steamos_linux,
                 deck:         i.platforms.steam_deck_compat_category,
                 early_access: i.is_early_access,
+                tag_ids:      i.tagids,
+                description:  i.basic_info.short_description.trim().to_string(),
+                cover_url:    i.assets.header
+                    .filter(|_| !i.assets.asset_url_format.is_empty())
+                    .map(|h| format!("{STORE_ASSETS}/{}", i.assets.asset_url_format.replace("${FILENAME}", &h))),
+                screenshots:  i.screenshots.all_ages_screenshots.iter()
+                    .take(SCREENSHOTS)
+                    .map(|s| format!("{STORE_ASSETS}/{}", s.filename.replacen(".jpg", ".600x338.jpg", 1)))
+                    .collect(),
             })
         })
         .collect())
@@ -671,11 +751,17 @@ mod tests {
         let info = parse_store_info(r#"{"response":{"store_items":[
             {"appid":5,"name":"Early","is_early_access":true,
              "reviews":{"summary_filtered":{"review_count":200,"percent_positive":66}},
-             "platforms":{"windows":true,"steamos_linux":true,"steam_deck_compat_category":3}},
+             "platforms":{"windows":true,"steamos_linux":true,"steam_deck_compat_category":3},
+             "tagids":[19,122],"basic_info":{"short_description":"Dig. "},
+             "assets":{"asset_url_format":"steam/apps/5/${FILENAME}?t=1","header":"ab/header.jpg"},
+             "screenshots":{"all_ages_screenshots":[{"filename":"steam/apps/5/ss_1.jpg?t=1","ordinal":1}]}},
             {"appid":6,"name":"Bare","platforms":{"windows":true},"reviews":{}},
             {"id":999999999,"success":15,"name":"","appid":0}]}}"#).unwrap();
         assert_eq!(info, [
-            (5, StoreInfo { name: "Early".into(), review_pct: Some(66), review_count: 200, linux: true, deck: 3, early_access: true }),
+            (5, StoreInfo { name: "Early".into(), review_pct: Some(66), review_count: 200, linux: true, deck: 3, early_access: true,
+                tag_ids: vec![19, 122], description: "Dig.".into(),
+                cover_url: Some(format!("{STORE_ASSETS}/steam/apps/5/ab/header.jpg?t=1")),
+                screenshots: vec![format!("{STORE_ASSETS}/steam/apps/5/ss_1.600x338.jpg?t=1")] }),
             (6, StoreInfo { name: "Bare".into(), ..Default::default() }),
         ]);
         assert!(parse_store_info(r#"{"response":{}}"#).unwrap().is_empty());

@@ -152,7 +152,7 @@ pub fn draw(f: &mut Frame, app: &App, covers: &mut ImageRenderer) {
 
     match app.active_tab {
         Tab::Library  => draw_library(f, app, covers, root[1]),
-        Tab::Wishlist => draw_wishlist(f, app, root[1]),
+        Tab::Wishlist => draw_wishlist(f, app, covers, root[1]),
         Tab::Stats    => draw_stats(f, app, root[1]),
     }
 
@@ -203,7 +203,7 @@ fn key_hints(app: &App) -> &'static str {
         Tab::Library =>
            " i install · u uninstall · p play · / search · l sync · ? keys",
         Tab::Wishlist =>
-           " / search · l at low · d Deck verified · m max price · s sort · o open · r refresh · ? keys",
+           " / search · l low · d Deck · m price · ] [ shots · s sort · o open · r refresh · ? keys",
         Tab::Stats =>
            " Tab next tab · ? keys · q quit",
     }
@@ -339,7 +339,7 @@ fn draw_game_detail(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: 
 // ─────────────────────────────────────────────
 // Wishlist tab
 // ─────────────────────────────────────────────
-fn draw_wishlist(f: &mut Frame, app: &App, area: Rect) {
+fn draw_wishlist(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rect) {
     if app.wishlist.is_empty() {
         let (text, color) = if app.wishlist_loading {
             ("⏳ Fetching wishlist sales…", accent())
@@ -355,6 +355,25 @@ fn draw_wishlist(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+
+    // Preview of the selected game: beside the list, or below it in a narrow window.
+    let area = if area.width >= 130 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(0), Constraint::Length(48)])
+            .split(area);
+        draw_wish_side(f, app, covers, cols[1]);
+        cols[0]
+    } else if area.height >= 24 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(11)])
+            .split(area);
+        draw_wish_strip(f, app, covers, rows[1]);
+        rows[0]
+    } else {
+        area
+    };
 
     let inner = Layout::default()
         .direction(Direction::Vertical)
@@ -544,6 +563,7 @@ const HELP: &[(&str, &str)] = &[
     ("/", "search as you type (Enter or Esc to stop)"),
     ("l", "only games at their lowest Steam price"),
     ("d", "only Steam Deck Verified games"),
+    ("] / [", "next / previous screenshot"),
     ("m", "max price: 20 → 50 → 100 → any"),
     ("Esc", "clear the search, filters and status message"),
     ("r", "refresh sales from IsThereAnyDeal"),
@@ -677,6 +697,72 @@ fn deal_color(tag: &str) -> Color {
     else if tag.contains("Cross") { Color::LightRed }
     else if tag.contains("Match") { warn() }
     else                          { ok()   }
+}
+
+/// Cover, screenshot and description, stacked. Short windows skip the cover:
+/// the screenshot says more about the game.
+fn draw_wish_side(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rect) {
+    let cover_rows = if area.height >= 34 { 11 } else { 0 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(cover_rows), Constraint::Length(15), Constraint::Min(0)])
+        .split(area);
+
+    if cover_rows > 0 {
+        let block = panel(" Cover ".into());
+        let inside = block.inner(chunks[0]);
+        f.render_widget(block, chunks[0]);
+        if let Some(e) = app.selected_wish() {
+            match &e.cover_url {
+                Some(url) => covers.render_url(f, url, inside),
+                None      => covers.render(f, e.app_id, inside),
+            }
+        }
+    }
+    draw_screenshot(f, app, covers, chunks[1]);
+    draw_wish_text(f, app, chunks[2]);
+}
+
+/// Screenshot on the left, description on the right.
+fn draw_wish_strip(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(34), Constraint::Min(0)])
+        .split(area);
+    draw_screenshot(f, app, covers, cols[0]);
+    draw_wish_text(f, app, cols[1]);
+}
+
+fn draw_screenshot(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rect) {
+    let shots = app.selected_wish().map_or(&[][..], |e| &e.screenshots);
+    let title = if shots.is_empty() {
+        " Screenshot ".into()
+    } else {
+        format!(" Screenshot {}/{} ", app.wishlist_shot + 1, shots.len())
+    };
+    let block = panel(title);
+    let inside = block.inner(area);
+    f.render_widget(block, area);
+    match shots.get(app.wishlist_shot) {
+        Some(url) => covers.render_url(f, url, inside),
+        None      => f.render_widget(Paragraph::new("No screenshots.").style(Style::default().fg(dim())), inside),
+    }
+}
+
+fn draw_wish_text(f: &mut Frame, app: &App, area: Rect) {
+    let Some(e) = app.selected_wish() else {
+        f.render_widget(Paragraph::new("No game selected.").style(Style::default().fg(dim())).block(panel(String::new())), area);
+        return;
+    };
+    let lines = vec![
+        Line::from(Span::styled(e.tags.join(" · "), Style::default().fg(accent()))),
+        Line::from(e.description.as_str()),
+    ];
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(panel(format!(" {} ", e.name))), area);
+}
+
+fn panel(title: String) -> Block<'static> {
+    Block::default().borders(Borders::ALL).border_style(Style::default().fg(border())).title(title)
 }
 
 /// Sort order, counts and active filters, plus a mark while refreshing.
