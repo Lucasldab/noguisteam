@@ -338,14 +338,55 @@ struct WishlistInner {
 struct WishlistItem {
     appid: u32,
 }
-#[derive(Deserialize)]
-struct AppDetailsWrapper {
-    success: bool,
-    data:    Option<AppDetailsData>,
+/// What the store's batch lookup says about one app.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoreInfo {
+    name:         String,
+    review_pct:   Option<u32>,
+    review_count: u32,
+    linux:        bool,
+    deck:         u8,
+    early_access: bool,
 }
 #[derive(Deserialize)]
-struct AppDetailsData {
-    name: String,
+struct StoreItemsResponse {
+    response: StoreItems,
+}
+#[derive(Deserialize)]
+struct StoreItems {
+    #[serde(default)]
+    store_items: Vec<StoreItem>,
+}
+#[derive(Deserialize)]
+struct StoreItem {
+    #[serde(default)]
+    appid:           u32,
+    #[serde(default)]
+    name:            String,
+    #[serde(default)]
+    is_early_access: bool,
+    #[serde(default)]
+    platforms:       StorePlatforms,
+    #[serde(default)]
+    reviews:         StoreReviews,
+}
+#[derive(Deserialize, Default)]
+struct StorePlatforms {
+    #[serde(default)]
+    steamos_linux: bool,
+    #[serde(default)]
+    steam_deck_compat_category: u8,
+}
+#[derive(Deserialize, Default)]
+struct StoreReviews {
+    summary_filtered: Option<StoreReviewSummary>,
+}
+#[derive(Deserialize)]
+struct StoreReviewSummary {
+    #[serde(default)]
+    review_count:     u32,
+    #[serde(default)]
+    percent_positive: u32,
 }
 #[derive(Deserialize)]
 struct ItadPriceItem {
@@ -392,10 +433,6 @@ pub fn fetch_wishlist_sales(
     if app_ids.is_empty() {
         return Ok(vec![]);
     }
-
-    // Resolve names: library DB, then names cached from earlier refreshes;
-    // only appids never seen before hit `appdetails` (rate-limited ~200/day).
-    let names = resolve_names(&app_ids, db, |appid| fetch_app_name(client, appid));
 
     let shop_ids: Vec<String> = app_ids.iter().map(|id| format!("app/{}", id)).collect();
     let itad_lookup_resp = client
@@ -449,6 +486,14 @@ pub fn fetch_wishlist_sales(
         price_items.append(&mut chunk_items);
     }
 
+    // Names, reviews and Linux support, for the games on sale only.
+    let on_sale: Vec<u32> = price_items.iter()
+        .filter(|i| !i.deals.is_empty())
+        .filter_map(|i| itad_to_steam.get(&i.id).copied())
+        .collect();
+    let store = fetch_store_info(client, &on_sale, &config.country);
+    let names = resolve_names(&on_sale, db, &store);
+
     let mut results = Vec::new();
     for item in price_items {
         let Some(best) = item.deals.iter()
@@ -475,7 +520,10 @@ pub fn fetch_wishlist_sales(
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| format!("https://store.steampowered.com/app/{}", steam_appid));
 
+        let info = store.get(&steam_appid).cloned().unwrap_or_default();
+
         results.push(WishlistEntry {
+            app_id:           steam_appid,
             name,
             current_price:    current,
             regular_price:    best.regular.amount,
@@ -484,44 +532,82 @@ pub fn fetch_wishlist_sales(
             store_low,
             historical_low,
             url,
+            review_pct:       info.review_pct,
+            review_count:     info.review_count,
+            linux:            info.linux,
+            deck:             info.deck,
+            early_access:     info.early_access,
         });
     }
 
     Ok(results)
 }
 
-/// Maps each appid to a display name, calling `fetch` only for appids that are
-/// neither in the library nor in the name cache. Fetched names are cached.
+/// Maps each appid to a display name: the library's, then the store's, then one
+/// cached from an earlier refresh. Store names are cached for when it is down.
 fn resolve_names(
     app_ids: &[u32],
     db: &Database,
-    mut fetch: impl FnMut(u32) -> Option<String>,
+    store: &std::collections::HashMap<u32, StoreInfo>,
 ) -> std::collections::HashMap<u32, String> {
     app_ids.iter().map(|&appid| {
+        let cached = db.cached_app_name(appid);
+        let from_store = store.get(&appid).map(|i| i.name.clone());
+        if let Some(name) = from_store.as_ref().filter(|n| Some(*n) != cached.as_ref()) {
+            let _ = db.cache_app_name(appid, name);
+        }
         let name = db.name_for(appid)
-            .or_else(|| db.cached_app_name(appid))
-            .or_else(|| {
-                let name = fetch(appid)?;
-                let _ = db.cache_app_name(appid, &name);
-                Some(name)
-            })
+            .or(from_store)
+            .or(cached)
             .unwrap_or_else(|| format!("AppID {}", appid));
         (appid, name)
     }).collect()
 }
 
-fn fetch_app_name(client: &reqwest::blocking::Client, appid: u32) -> Option<String> {
-    let url = format!(
-        "https://store.steampowered.com/api/appdetails?appids={}&filters=basic",
-        appid
-    );
-    let mut map = client.get(&url).send().ok()?
-        .json::<std::collections::HashMap<String, AppDetailsWrapper>>().ok()?;
-    let wrapper = map.remove(&appid.to_string())?;
-    if !wrapper.success {
-        return None;
-    }
-    wrapper.data.map(|d| d.name)
+/// Looks up many apps per request. A failed batch is left out: prices are still
+/// worth showing without reviews.
+fn fetch_store_info(
+    client: &reqwest::blocking::Client,
+    app_ids: &[u32],
+    country: &str,
+) -> std::collections::HashMap<u32, StoreInfo> {
+    // The query travels in the URL, so keep each batch well under URL limits.
+    const STORE_CHUNK: usize = 100;
+    app_ids.chunks(STORE_CHUNK)
+        .filter_map(|chunk| {
+            let query = serde_json::json!({
+                "ids": chunk.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
+                "context": { "language": "english", "country_code": country },
+                "data_request": { "include_reviews": true, "include_platforms": true, "include_release": true },
+            });
+            let text = client
+                .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
+                .query(&[("input_json", query.to_string())])
+                .send().ok()?
+                .error_for_status().ok()?
+                .text().ok()?;
+            parse_store_info(&text).ok()
+        })
+        .flatten()
+        .collect()
+}
+
+fn parse_store_info(text: &str) -> Result<Vec<(u32, StoreInfo)>> {
+    let body: StoreItemsResponse = serde_json::from_str(text)?;
+    Ok(body.response.store_items.into_iter()
+        .filter(|i| i.appid != 0 && !i.name.is_empty()) // unknown apps come back as 0
+        .map(|i| {
+            let reviews = i.reviews.summary_filtered.filter(|r| r.review_count > 0);
+            (i.appid, StoreInfo {
+                name:         i.name,
+                review_pct:   reviews.as_ref().map(|r| r.percent_positive),
+                review_count: reviews.as_ref().map_or(0, |r| r.review_count),
+                linux:        i.platforms.steamos_linux,
+                deck:         i.platforms.steam_deck_compat_category,
+                early_access: i.is_early_access,
+            })
+        })
+        .collect())
 }
 
 fn classify_deal(
@@ -561,29 +647,38 @@ mod tests {
     }
 
     #[test]
-    fn wishlist_names_are_fetched_once_then_cached() {
+    fn names_come_from_library_then_store_then_cache() {
         let db = Database::open(Path::new(":memory:")).unwrap();
         db.conn().execute(
             "INSERT INTO games (appid, name, playtime_forever, last_played, installed) VALUES (10, 'Owned', 0, 0, 0)",
             [],
         ).unwrap();
+        let wished = StoreInfo { name: "Wished".into(), ..Default::default() };
+        let store = std::collections::HashMap::from([(20, wished)]);
 
-        let mut fetched = Vec::new();
-        let names = resolve_names(&[10, 20, 30], &db, |id| {
-            fetched.push(id);
-            (id == 20).then(|| "Wished".to_string())
-        });
-        assert_eq!(fetched, [20, 30]);
+        let names = resolve_names(&[10, 20, 30], &db, &store);
         assert_eq!(names[&10], "Owned");
         assert_eq!(names[&20], "Wished");
         assert_eq!(names[&30], "AppID 30");
 
-        // Next refresh: 20 comes from the cache; only the unresolved 30 and the
-        // genuinely new 40 are looked up.
-        let mut fetched = Vec::new();
-        let names = resolve_names(&[10, 20, 30, 40], &db, |id| { fetched.push(id); None });
-        assert_eq!(fetched, [30, 40]);
+        // Store unreachable on the next refresh: the cached name is used.
+        let names = resolve_names(&[20], &db, &std::collections::HashMap::new());
         assert_eq!(names[&20], "Wished");
+    }
+
+    #[test]
+    fn store_info_is_read_and_unknown_apps_are_skipped() {
+        let info = parse_store_info(r#"{"response":{"store_items":[
+            {"appid":5,"name":"Early","is_early_access":true,
+             "reviews":{"summary_filtered":{"review_count":200,"percent_positive":66}},
+             "platforms":{"windows":true,"steamos_linux":true,"steam_deck_compat_category":3}},
+            {"appid":6,"name":"Bare","platforms":{"windows":true},"reviews":{}},
+            {"id":999999999,"success":15,"name":"","appid":0}]}}"#).unwrap();
+        assert_eq!(info, [
+            (5, StoreInfo { name: "Early".into(), review_pct: Some(66), review_count: 200, linux: true, deck: 3, early_access: true }),
+            (6, StoreInfo { name: "Bare".into(), ..Default::default() }),
+        ]);
+        assert!(parse_store_info(r#"{"response":{}}"#).unwrap().is_empty());
     }
 
     #[test]

@@ -373,30 +373,48 @@ fn draw_wishlist(f: &mut Frame, app: &App, area: Rect) {
         &std::env::var("COUNTRY").unwrap_or_else(|_| "US".into())
     );
 
-    let header = Row::new(vec!["Game", "Deal", "Price", "Regular", "Discount", "Steam Low", "Historic Low"])
+    // Narrow windows drop the least useful columns; the price keeps the deal's color.
+    let show_deal = area.width >= 105;
+    let show_all  = area.width >= 130;
+    let money = |v: f64| format!("{}{:.2}", sym, v);
+    let low   = |v: Option<f64>| Cell::from(v.map_or_else(|| "N/A".into(), money)).style(Style::default().fg(dim()));
+
+    let mut columns = vec![("Game", Constraint::Min(18))];
+    if show_deal { columns.push(("Deal", Constraint::Length(21))); }
+    columns.push(("Price", Constraint::Length(9)));
+    if show_all  { columns.push(("Regular", Constraint::Length(9))); }
+    columns.extend([
+        ("Discount",  Constraint::Length(8)),
+        ("Reviews",   Constraint::Length(7)),
+        ("EA",        Constraint::Length(2)),
+        ("Linux",     Constraint::Length(5)),
+        ("Deck",      Constraint::Length(10)),
+        ("Steam Low", Constraint::Length(9)),
+    ]);
+    if show_all  { columns.push(("Historic Low", Constraint::Length(12))); }
+
+    let header = Row::new(columns.iter().map(|(title, _)| *title).collect::<Vec<_>>())
         .style(Style::default().fg(accent()).add_modifier(Modifier::BOLD));
 
     let rows: Vec<Row> = app.wishlist.iter().map(|e| {
-        Row::new(vec![
-            Cell::from(e.name.as_str()),
-            Cell::from(Span::styled(e.deal_tag.as_str(), Style::default().fg(deal_color(&e.deal_tag)))),
-            Cell::from(format!("{}{:.2}", sym, e.current_price)),
-            Cell::from(format!("{}{:.2}", sym, e.regular_price)).style(Style::default().fg(dim())),
+        let deal = Style::default().fg(deal_color(&e.deal_tag));
+        let mut cells = vec![Cell::from(e.name.as_str())];
+        if show_deal { cells.push(Cell::from(e.deal_tag.as_str()).style(deal)); }
+        cells.push(Cell::from(money(e.current_price)).style(if show_deal { Style::default() } else { deal }));
+        if show_all  { cells.push(Cell::from(money(e.regular_price)).style(Style::default().fg(dim()))); }
+        cells.extend([
             Cell::from(format!("-{}%", e.discount_percent)).style(Style::default().fg(warn())),
-            Cell::from(e.store_low.map_or_else(|| "N/A".into(), |v| format!("{}{:.2}", sym, v))).style(Style::default().fg(dim())),
-            Cell::from(e.historical_low.map_or_else(|| "N/A".into(), |v| format!("{}{:.2}", sym, v))).style(Style::default().fg(dim())),
-        ])
+            review_cell(e.review_pct),
+            Cell::from(if e.early_access { "EA" } else { "" }).style(Style::default().fg(warn())),
+            Cell::from(if e.linux { "●" } else { "○" }).style(Style::default().fg(if e.linux { ok() } else { dim() })),
+            deck_cell(e.deck),
+            low(e.store_low),
+        ]);
+        if show_all  { cells.push(low(e.historical_low)); }
+        Row::new(cells)
     }).collect();
 
-    let table = Table::new(rows, [
-        Constraint::Percentage(28),
-        Constraint::Percentage(22),
-        Constraint::Percentage(8),
-        Constraint::Percentage(8),
-        Constraint::Percentage(8),
-        Constraint::Percentage(10),
-        Constraint::Percentage(10),
-    ])
+    let table = Table::new(rows, columns.iter().map(|(_, width)| *width).collect::<Vec<_>>())
     .header(header)
     .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(border()))
         .title(format!(" Wishlist Sales — sorted by {} ({} on sale) ", sort_label, app.wishlist.len())))
@@ -523,7 +541,7 @@ const HELP: &[(&str, &str)] = &[
     ("#", "Wishlist"),
     ("j / k  ↓ / ↑", "move"),
     ("r", "refresh sales from IsThereAnyDeal"),
-    ("s", "sort: saving × discount % → discount → price"),
+    ("s", "sort: best deal → discount → price"),
     ("o", "open the store page in the browser"),
     ("#", "Install popup"),
     ("any key", "close it once the install has finished"),
@@ -653,6 +671,27 @@ fn deal_color(tag: &str) -> Color {
     else if tag.contains("Cross") { Color::LightRed }
     else if tag.contains("Match") { warn() }
     else                          { ok()   }
+}
+
+/// Positive reviews, colored at Steam's own thresholds (70% positive, 40% mixed).
+fn review_cell(pct: Option<u32>) -> Cell<'static> {
+    let (text, color) = match pct {
+        None              => ("—".into(), dim()),
+        Some(p) if p >= 70 => (format!("{p}%"), ok()),
+        Some(p) if p >= 40 => (format!("{p}%"), warn()),
+        Some(p)            => (format!("{p}%"), err()),
+    };
+    Cell::from(text).style(Style::default().fg(color))
+}
+
+fn deck_cell(rating: u8) -> Cell<'static> {
+    let (text, color) = match rating {
+        3 => ("● verified", ok()),
+        2 => ("● playable", warn()),
+        1 => ("● no",       err()),
+        _ => ("○",          dim()),
+    };
+    Cell::from(text).style(Style::default().fg(color))
 }
 
 fn currency_symbol(country: &str) -> &'static str {

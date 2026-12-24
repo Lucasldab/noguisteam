@@ -101,6 +101,8 @@ fn push_bounded(output: &mut Vec<String>, line: String) {
 // ─────────────────────────────────────────────
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WishlistEntry {
+    #[serde(default)]
+    pub app_id:           u32,
     pub name:             String,
     pub current_price:    f64,
     pub regular_price:    f64,
@@ -109,15 +111,39 @@ pub struct WishlistEntry {
     pub store_low:        Option<f64>,
     pub historical_low:   Option<f64>,
     pub url:              String,   // Steam store page URL
+    // Defaults let a cache written before these fields existed still load.
+    /// Positive reviews in all languages, in percent.
+    #[serde(default)]
+    pub review_pct:       Option<u32>,
+    #[serde(default)]
+    pub review_count:     u32,
+    /// Has a native Linux build.
+    #[serde(default)]
+    pub linux:            bool,
+    /// Steam Deck rating: 3 verified, 2 playable, 1 unsupported, 0 unknown.
+    #[serde(default)]
+    pub deck:             u8,
+    #[serde(default)]
+    pub early_access:     bool,
 }
 
 impl WishlistEntry {
-    /// Money saved (regular − current) weighted by the discount fraction, so
-    /// a large saving at a deep discount ranks above the same saving on a
-    /// small markdown of an expensive game.
+    /// Discount × how close the price is to its Steam low × reviews, each 0–1.
+    /// The price itself plays no part, so cheap games compete with expensive
+    /// ones, and a "sale" at several times the usual low sinks.
     pub fn deal_score(&self) -> f64 {
-        let saved = (self.regular_price - self.current_price).max(0.0);
-        saved * f64::from(self.discount_percent) / 100.0
+        let low = self.store_low.or(self.historical_low).unwrap_or(self.current_price);
+        let near_low = if self.current_price > 0.0 { (low / self.current_price).clamp(0.0, 1.0) } else { 1.0 };
+        f64::from(self.discount_percent) / 100.0 * near_low * self.review_score()
+    }
+
+    /// Share of positive reviews, pulled towards 70% while there are few.
+    fn review_score(&self) -> f64 {
+        const TYPICAL: f64 = 0.7;
+        const WEIGHT:  f64 = 50.0;
+        let n = f64::from(self.review_count);
+        let positive = self.review_pct.map_or(TYPICAL, |p| f64::from(p) / 100.0);
+        (positive * n + TYPICAL * WEIGHT) / (n + WEIGHT)
     }
 }
 
@@ -163,7 +189,7 @@ pub struct App {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WishlistSort {
-    /// Biggest saving weighted by discount: see `WishlistEntry::deal_score`.
+    /// Best deal first: see `WishlistEntry::deal_score`.
     Deal,
     Discount,
     Price,
