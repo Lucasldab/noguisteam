@@ -8,7 +8,7 @@ use ratatui::{layout::Rect, Frame};
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol, StatefulImage};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
 pub struct ImageRenderer {
     picker:    Picker,
@@ -21,6 +21,8 @@ pub struct ImageRenderer {
     failed:    Arc<Mutex<HashSet<u32>>>,
     /// AppIDs currently being downloaded in a background worker thread.
     in_flight: Arc<Mutex<HashSet<u32>>>,
+    /// Set by a worker when its download ends, so the UI knows to redraw.
+    finished:  Arc<AtomicBool>,
 }
 
 impl ImageRenderer {
@@ -34,7 +36,13 @@ impl ImageRenderer {
             client,
             failed:    Arc::new(Mutex::new(HashSet::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            finished:  Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// True once after any cover download has ended since the last call.
+    pub fn take_finished(&self) -> bool {
+        self.finished.swap(false, Ordering::AcqRel)
     }
 
     /// Draw the game header image into `area`.
@@ -78,12 +86,14 @@ impl ImageRenderer {
         let client     = self.client.clone();
         let failed     = Arc::clone(&self.failed);
         let in_flight  = Arc::clone(&self.in_flight);
+        let finished   = Arc::clone(&self.finished);
         std::thread::spawn(move || {
             let ok = fetch_header(&client, app_id, &dest).is_ok();
             if !ok {
                 if let Ok(mut f) = failed.lock() { f.insert(app_id); }
             }
             if let Ok(mut g) = in_flight.lock() { g.remove(&app_id); }
+            finished.store(true, Ordering::Release);
         });
     }
 }

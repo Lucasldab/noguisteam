@@ -195,9 +195,13 @@ fn run(
         });
     }
 
+    // Draw only when something on screen may have changed.
+    let mut dirty = true;
+
     loop {
         // ── Drain install subprocess output ──
         while let Ok(msg) = install_rx.try_recv() {
+            dirty = true;
             if app.install_state.feed(msg) {
                 let _ = app.reload_games(db);
             }
@@ -205,6 +209,7 @@ fn run(
 
         // ── Drain wishlist fetch result ──────
         if let Ok(result) = wishlist_rx.try_recv() {
+            dirty = true;
             app.wishlist_loading = false;
             match result {
                 Ok(mut entries) => {
@@ -219,6 +224,7 @@ fn run(
 
         // ── Drain library sync result ────────
         if let Ok(result) = sync_rx.try_recv() {
+            dirty = true;
             app.sync_loading = false;
             match result {
                 Ok(n)  => { let _ = app.reload_games(db); app.set_status(format!("Synced — {} games.", n)); }
@@ -230,17 +236,24 @@ fn run(
         if app.needs_clear {
             app.needs_clear = false;
             term.clear()?;
+            dirty = true;
         }
 
         // ── Draw TUI ─────────────────────────
-        term.draw(|f| ui::draw(f, app, renderer))?;
+        if renderer.take_finished() { dirty = true; }
+        if dirty {
+            term.draw(|f| ui::draw(f, app, renderer))?;
+            dirty = false;
+        }
 
         // ── Poll events ──────────────────────
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
 
-        if let Event::Key(key) = event::read()? {
+        let ev = event::read()?;
+        dirty = !matches!(ev, Event::Mouse(_)); // nothing reacts to the mouse
+        if let Event::Key(key) = ev {
             // Help popup: any key closes it.
             if app.show_help {
                 app.show_help = false;
