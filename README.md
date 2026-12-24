@@ -11,7 +11,8 @@ Built in Rust with [ratatui](https://github.com/ratatui-org/ratatui). Steam clie
 * Library tab — install / uninstall / launch games, incremental search, cover art preview.
 * Wishlist tab — fetch active sales via [IsThereAnyDeal](https://isthereanydeal.com), sort by deal quality / discount / price, open store page.
 * Local SQLite cache of your Steam library.
-* Async installs and wishlist fetches — UI stays responsive.
+* Installs run in the background: hide the popup with `Esc` and a progress line stays visible on every tab.
+* Async wishlist fetches — UI stays responsive.
 * Panic-safe terminal restore.
 
 ---
@@ -84,7 +85,7 @@ noguisteam login    # cache the steamcmd login (once, or when it expires)
 
 * `↑` / `↓` or `k` / `j` — navigate
 * `/` — incremental search (Esc to clear)
-* `i` — install selected game
+* `i` — install selected game; on a game being installed, show its output again
 * `u` — uninstall selected game
 * `p` — launch via Steam
 * `l` — sync library from Steam Web API

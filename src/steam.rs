@@ -186,6 +186,19 @@ fn is_steam_running() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the client has a game running. It starts every game under its
+/// `reaper` helper, as `reaper SteamLaunch AppId=<id> -- …`.
+pub fn is_game_running() -> bool {
+    let Ok(out) = Command::new("pgrep").args(["-x", "reaper"]).output() else { return false };
+    String::from_utf8_lossy(&out.stdout).split_whitespace().any(|pid| {
+        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| is_game_launch(&c))
+    })
+}
+
+fn is_game_launch(cmdline: &[u8]) -> bool {
+    cmdline.split(|b| *b == 0).any(|arg| arg == b"SteamLaunch")
+}
+
 /// If Steam is running, ask it to shut down gracefully and relaunch silently.
 /// Needed after every steamcmd login, whatever its outcome: steamcmd logging
 /// in kicks the client off ("Session Replaced") and the client never logs back
@@ -735,6 +748,12 @@ mod tests {
         let environ = b"HOME=/home/u\0STEAM_FORCE_DESKTOPUI_SCALING=1.5\0STEAM_RUNTIME=1\0TOKEN=x=y\0";
         assert_eq!(client_env(environ), [("STEAM_FORCE_DESKTOPUI_SCALING".to_string(), "1.5".to_string())]);
         assert!(client_env(b"").is_empty());
+    }
+
+    #[test]
+    fn a_running_game_is_recognised_by_steams_launch_helper() {
+        assert!(is_game_launch(b"/home/u/.local/share/Steam/ubuntu12_32/reaper\0SteamLaunch\0AppId=10\0--\0game\0"));
+        assert!(!is_game_launch(b"reaper\0--config\0x\0"));
     }
 
     #[test]

@@ -8,14 +8,14 @@ mod steam;
 mod steamcmd;
 mod ui;
 
-use app::{App, InstallMsg, InstallState, Tab, WishlistEntry, WishlistFilter, WishlistSort};
+use app::{App, Confirm, InstallMsg, Job, PopupKey, Tab, WishlistEntry, WishlistFilter, WishlistSort};
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use db::Database;
-use steamcmd::Op;
+use steamcmd::{Op, Steamcmd, Stop};
 use cover::ImageRenderer;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
@@ -35,6 +35,14 @@ Usage: noguisteam [login]
 
 Settings: ~/.config/noguisteam/env (created on first run)
 ";
+
+/// The link to the install thread. Outlives the TUI, so quitting can still
+/// wait for the thread to clean up.
+struct Installs {
+    tx:   mpsc::Sender<InstallMsg>,
+    rx:   mpsc::Receiver<InstallMsg>,
+    stop: Stop,
+}
 
 fn main() -> anyhow::Result<()> {
     let cmd = std::env::args().nth(1);
@@ -123,7 +131,10 @@ fn main() -> anyhow::Result<()> {
     let backend  = CrosstermBackend::new(stdout);
     let mut term = Terminal::new(backend)?;
 
-    let result = run(&mut term, &mut app, &db, &db_path, &config, &mut renderer, &http);
+    let (tx, rx)  = mpsc::channel::<InstallMsg>();
+    let installs  = Installs { tx, rx, stop: Stop::default() };
+
+    let result = run(&mut term, &mut app, &db, &db_path, &config, &mut renderer, &http, &installs);
 
     disable_raw_mode()?;
     execute!(term.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
@@ -132,12 +143,31 @@ fn main() -> anyhow::Result<()> {
     if let Err(e) = result {
         eprintln!("Error: {}", e);
     }
+    if let Some(job) = app.job.filter(Job::running) {
+        wind_down(&job, &installs);
+    }
     Ok(())
+}
+
+/// Quit while a job runs: an install stops (it resumes next time), an
+/// uninstall finishes, and Steam comes back before the shell does.
+fn wind_down(job: &Job, installs: &Installs) {
+    println!("{} {}…", if job.uninstall { "Finishing the uninstall of" } else { "Stopping the install of" }, job.name);
+    installs.stop.request();
+    for msg in &installs.rx {
+        match msg {
+            InstallMsg::Line(_)             => {}
+            InstallMsg::Note(note)          => println!("{note}"),
+            InstallMsg::Finished(Ok(done))  => { println!("{done}"); break; }
+            InstallMsg::Finished(Err(why))  => { println!("{}: {why}", job.name); break; }
+        }
+    }
 }
 
 // ─────────────────────────────────────────────
 // Main loop
 // ─────────────────────────────────────────────
+#[allow(clippy::too_many_arguments)]
 fn run(
     term:     &mut Terminal<CrosstermBackend<io::Stdout>>,
     app:      &mut App,
@@ -146,9 +176,9 @@ fn run(
     config:   &steam::SteamConfig,
     renderer: &mut ImageRenderer,
     http:     &reqwest::blocking::Client,
+    installs: &Installs,
 ) -> anyhow::Result<()> {
 
-    let (install_tx, install_rx)   = mpsc::channel::<InstallMsg>();
     let (wishlist_tx, wishlist_rx) = mpsc::channel::<Result<Vec<WishlistEntry>, String>>();
     let (sync_tx, sync_rx)         = mpsc::channel::<Result<usize, String>>();
 
@@ -188,9 +218,9 @@ fn run(
 
     loop {
         // ── Drain install subprocess output ──
-        while let Ok(msg) = install_rx.try_recv() {
+        while let Ok(msg) = installs.rx.try_recv() {
             dirty = true;
-            if app.install_state.feed(msg) {
+            if app.feed_job(msg) {
                 let _ = app.reload_games(db);
             }
         }
@@ -240,25 +270,34 @@ fn run(
         let ev = event::read()?;
         dirty = !matches!(ev, Event::Mouse(_)); // nothing reacts to the mouse
         if let Event::Key(key) = ev {
-            // A finished install's popup: any key closes it and does nothing else.
-            if app.install_state.dismiss() {
-                continue;
-            }
+            let previous = app.confirm.take();
             // Help popup: any key closes it.
             if app.show_help {
                 app.show_help = false;
                 continue;
             }
-            if key.code == KeyCode::Char('?')
-                && !app.search_mode
-                && !matches!(app.install_state, InstallState::Running { .. })
+            let quit = matches!(key.code, KeyCode::Char('q' | 'Q')) && !app.search_mode;
+            // `q` still works in the popup of a running job.
+            if !(quit && app.job_running())
+                && app.popup_key(key.code == KeyCode::Esc) == PopupKey::Handled
             {
+                continue;
+            }
+            if key.code == KeyCode::Esc && !app.search_mode && app.dismiss_finished() {
+                continue;
+            }
+            if key.code == KeyCode::Char('?') && !app.search_mode {
                 app.show_help = true;
                 continue;
             }
             match key.code {
-                KeyCode::Char('q') | KeyCode::Char('Q') if !app.search_mode => {
-                    app.should_quit = true;
+                _ if quit => {
+                    let warning = match &app.job {
+                        Some(j) if !j.uninstall => format!("{} is still installing — q again stops it and quits (it resumes when you install it again).", j.name),
+                        Some(j)                 => format!("{} is still uninstalling — q again quits once it is done.", j.name),
+                        None                    => String::new(),
+                    };
+                    app.should_quit = app.confirmed(Confirm::Quit, previous, warning);
                 }
                 KeyCode::Tab => {
                     app.next_tab();
@@ -270,9 +309,10 @@ fn run(
             }
 
             if app.should_quit { break; }
+            if quit { continue; }
 
             match app.active_tab {
-                Tab::Library  => handle_library(key, app, db_path, config, install_tx.clone(), sync_tx.clone(), http),
+                Tab::Library  => handle_library(key, previous, app, db_path, config, installs, sync_tx.clone(), http),
                 Tab::Wishlist => handle_wishlist(key, app, config, db_path, http, wishlist_tx.clone()),
                 Tab::Stats    => {}
             }
@@ -288,10 +328,11 @@ fn run(
 #[allow(clippy::too_many_arguments)]
 fn handle_library(
     key:              crossterm::event::KeyEvent,
+    previous:         Option<Confirm>,
     app:              &mut App,
     db_path:          &Path,
     config:           &steam::SteamConfig,
-    install_tx:       mpsc::Sender<InstallMsg>,
+    installs:         &Installs,
     sync_tx:          mpsc::Sender<Result<usize, String>>,
     http:             &reqwest::blocking::Client,
 ) {
@@ -317,6 +358,9 @@ fn handle_library(
         }
         KeyCode::Char('i') | KeyCode::Char('I') => {
             if let Some(game) = app.selected_game().cloned() {
+                if app.show_job(game.app_id) || job_in_the_way(app) {
+                    return;
+                }
                 if game.installed {
                     app.set_status(format!("{} is already installed.", game.name));
                     return;
@@ -335,32 +379,33 @@ fn handle_library(
                     }
                 }
 
-                app.install_state = InstallState::Running {
-                    app_id,
-                    output: startup,
-                };
-
-                steamcmd::Steamcmd::from_config(config)
-                    .spawn(Op::Install(app_id), game.name, db_path.to_path_buf(), install_tx.clone());
+                app.job = Some(Job::new(app_id, game.name.clone(), false, startup));
+                Steamcmd::from_config(config)
+                    .spawn(Op::Install(app_id), game.name, db_path.to_path_buf(), installs.tx.clone(), installs.stop.clone());
             }
         }
         KeyCode::Char('u') | KeyCode::Char('U') => {
             if let Some(game) = app.selected_game().cloned() {
+                if job_in_the_way(app) {
+                    return;
+                }
                 if !game.installed {
                     app.set_status(format!("{} is not installed.", game.name));
                     return;
                 }
                 let app_id = game.app_id;
-                app.install_state = InstallState::Running {
-                    app_id,
-                    output: vec![format!("Uninstalling {} via steamcmd…", game.name)],
-                };
-                steamcmd::Steamcmd::from_config(config)
-                    .spawn(Op::Uninstall(app_id), game.name, db_path.to_path_buf(), install_tx.clone());
+                let startup = vec![format!("Uninstalling {} via steamcmd…", game.name)];
+                app.job = Some(Job::new(app_id, game.name.clone(), true, startup));
+                Steamcmd::from_config(config)
+                    .spawn(Op::Uninstall(app_id), game.name, db_path.to_path_buf(), installs.tx.clone(), installs.stop.clone());
             }
         }
         KeyCode::Char('p') | KeyCode::Char('P') => {
-            if let Some(game) = app.selected_game() {
+            if let Some(game) = app.selected_game().cloned() {
+                let warning = "steamcmd has signed Steam out, so achievements may not count — p again plays anyway.";
+                if !app.confirmed(Confirm::Play, previous, warning.into()) {
+                    return;
+                }
                 let _ = std::process::Command::new("steam")
                     .args(["-silent", &format!("steam://run/{}", game.app_id)])
                     .stdout(std::process::Stdio::null())
@@ -514,6 +559,13 @@ fn spawn_wishlist_fetch(
         })();
         let _ = tx.send(result);
     });
+}
+
+/// Says so if another install or uninstall is still running.
+fn job_in_the_way(app: &mut App) -> bool {
+    let Some(name) = app.job.as_ref().filter(|j| j.running()).map(|j| j.name.clone()) else { return false };
+    app.set_status(format!("Still busy with {name} — one install or uninstall at a time."));
+    true
 }
 
 fn show_wishlist_url(app: &mut App) {

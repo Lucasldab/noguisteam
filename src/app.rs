@@ -40,13 +40,6 @@ impl Tab {
 // ─────────────────────────────────────────────
 // Install progress
 // ─────────────────────────────────────────────
-#[derive(Debug, Clone)]
-pub enum InstallState {
-    Idle,
-    Running { app_id: u32, output: Vec<String> },
-    Done    { app_id: u32, success: bool, output: Vec<String> },
-}
-
 /// Lines kept for the popup; 50GB games emit thousands.
 pub const INSTALL_OUTPUT_CAP: usize = 200;
 
@@ -54,46 +47,107 @@ pub const INSTALL_OUTPUT_CAP: usize = 200;
 /// outcome: steamcmd output often says "error" or "failed" about harmless things.
 #[derive(Debug, Clone)]
 pub enum InstallMsg {
+    /// One line of steamcmd output.
     Line(String),
+    /// Something noguisteam itself is doing; also shown in the progress line.
+    Note(String),
     Finished(Result<String, String>),
 }
 
-impl InstallState {
-    /// Closes the popup of a finished install. Returns true if there was one.
-    pub fn dismiss(&mut self) -> bool {
-        let done = matches!(self, InstallState::Done { .. });
-        if done { *self = InstallState::Idle; }
-        done
+/// One `Update state (0x61) downloading, progress: 5.72 (55438849 / 970035750)`
+/// line. steamcmd prints one every two seconds; each stage counts from zero.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Progress {
+    pub stage: String,
+    pub done:  u64,
+    /// 0 while steamcmd doesn't know the size yet.
+    pub total: u64,
+}
+
+impl Progress {
+    pub fn parse(line: &str) -> Option<Self> {
+        let rest = line.trim().strip_prefix("Update state (")?;
+        let (stage, rest) = rest.split_once(") ")?.1.split_once(", progress: ")?;
+        let (done, total) = rest.split_once('(')?.1.strip_suffix(')')?.split_once(" / ")?;
+        Some(Self { stage: stage.to_string(), done: done.parse().ok()?, total: total.parse().ok()? })
     }
 
+    pub fn percent(&self) -> Option<u64> {
+        (self.total > 0).then(|| (self.done.saturating_mul(100) / self.total).min(100))
+    }
+}
+
+/// The install or uninstall that is running, or that ended and has not been
+/// dismissed. There is one at a time: steamcmd runs share a Steam directory.
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub app_id:    u32,
+    pub name:      String,
+    pub uninstall: bool,
+    pub output:    Vec<String>,
+    pub progress:  Option<Progress>,
+    /// What noguisteam is doing itself, once steamcmd is out of the way.
+    pub note:      Option<String>,
+    /// Popup closed; the progress line above the key hints stays.
+    pub hidden:    bool,
+    /// None while running, then whether it worked.
+    pub success:   Option<bool>,
+}
+
+impl Job {
+    pub fn new(app_id: u32, name: String, uninstall: bool, output: Vec<String>) -> Self {
+        Self { app_id, name, uninstall, output, progress: None, note: None, hidden: false, success: None }
+    }
+
+    pub fn running(&self) -> bool { self.success.is_none() }
+
     /// Takes one message from the install thread. Returns true when the
-    /// install just succeeded, so the caller can reload the library.
+    /// job just succeeded, so the caller can reload the library.
     pub fn feed(&mut self, msg: InstallMsg) -> bool {
-        let InstallState::Running { app_id, output } = self else { return false };
+        if !self.running() { return false; }
         match msg {
             InstallMsg::Line(line) => {
                 if line.contains("Waiting for confirmation") {
-                    if !output.iter().any(|l| l.contains("📱")) {
-                        output.push("📱 Approve Steam Guard in your mobile app…".to_string());
+                    if !self.output.iter().any(|l| l.contains("📱")) {
+                        self.output.push("📱 Approve Steam Guard in your mobile app…".to_string());
                     }
+                } else if let Some(progress) = Progress::parse(&line) {
+                    // One progress line that moves, not one every two seconds.
+                    if self.output.last().is_some_and(|l| Progress::parse(l).is_some()) {
+                        self.output.pop();
+                    }
+                    push_bounded(&mut self.output, line);
+                    self.progress = Some(progress);
                 } else {
-                    push_bounded(output, line);
+                    push_bounded(&mut self.output, line);
                 }
                 false
             }
+            InstallMsg::Note(line) => {
+                push_bounded(&mut self.output, line.clone());
+                self.note = Some(line);
+                false
+            }
             InstallMsg::Finished(result) => {
-                let (app_id, mut output) = (*app_id, std::mem::take(output));
                 let success = result.is_ok();
-                push_bounded(&mut output, match result {
+                push_bounded(&mut self.output, match result {
                     Ok(m)  => format!("✅ {m}"),
                     Err(m) => format!("❌ {m}"),
                 });
-                *self = InstallState::Done { app_id, success, output };
+                self.success = Some(success);
                 success
             }
         }
     }
 }
+
+/// What a key pressed while the install popup may be open does.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PopupKey { NotOpen, Handled }
+
+/// An action that needs a second press of the same key while a job runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirm { Quit, Play }
 
 fn push_bounded(output: &mut Vec<String>, line: String) {
     output.push(line);
@@ -185,7 +239,9 @@ pub struct App {
     pub show_help:     bool,
 
     // Install/uninstall
-    pub install_state: InstallState,
+    pub job:           Option<Job>,
+    /// The key that was just answered with a warning.
+    pub confirm:       Option<Confirm>,
 
     // Wishlist tab
     pub wishlist:      Vec<WishlistEntry>,
@@ -262,7 +318,8 @@ impl App {
             search:           String::new(),
             search_mode:      false,
             show_help:        false,
-            install_state:    InstallState::Idle,
+            job:              None,
+            confirm:          None,
             wishlist:         Vec::new(),
             wishlist_view:    Vec::new(),
             wishlist_sel:     0,
@@ -280,6 +337,51 @@ impl App {
 
         app.apply_filter();
         Ok(app)
+    }
+
+    // ── Install / uninstall ──────────────────
+
+    pub fn job_running(&self) -> bool {
+        self.job.as_ref().is_some_and(Job::running)
+    }
+
+    /// Feeds the job; true when it just succeeded.
+    pub fn feed_job(&mut self, msg: InstallMsg) -> bool {
+        self.job.as_mut().is_some_and(|j| j.feed(msg))
+    }
+
+    /// Keys while the popup is open go to the popup, so nothing happens unseen
+    /// behind it: Esc hides a running job, any key closes a finished one.
+    pub fn popup_key(&mut self, esc: bool) -> PopupKey {
+        match &mut self.job {
+            Some(j) if !j.hidden && j.running() => { j.hidden = esc; PopupKey::Handled }
+            Some(j) if !j.hidden                => { self.job = None; PopupKey::Handled }
+            _ => PopupKey::NotOpen,
+        }
+    }
+
+    /// Esc on a finished job whose popup is hidden clears its line.
+    pub fn dismiss_finished(&mut self) -> bool {
+        let done = self.job.as_ref().is_some_and(|j| !j.running());
+        if done { self.job = None; }
+        done
+    }
+
+    /// Reopens the popup if this game's job is running or failed.
+    pub fn show_job(&mut self, app_id: u32) -> bool {
+        match &mut self.job {
+            Some(j) if j.app_id == app_id && j.success != Some(true) => { j.hidden = false; true }
+            _ => false,
+        }
+    }
+
+    /// With a job running, true only on the second press in a row; the first
+    /// shows `warning`. Without one, always true.
+    pub fn confirmed(&mut self, what: Confirm, previous: Option<Confirm>, warning: String) -> bool {
+        if !self.job_running() || previous == Some(what) { return true; }
+        self.confirm = Some(what);
+        self.set_status(warning);
+        false
     }
 
     // ── Library ──────────────────────────────
@@ -519,73 +621,126 @@ mod tests {
         assert!(!app.search_mode);
     }
 
-    fn running() -> InstallState {
-        InstallState::Running { app_id: 7, output: vec!["Starting install for X…".into()] }
+    fn running() -> Job {
+        Job::new(7, "X".into(), false, vec!["Starting install for X…".into()])
     }
 
     fn line(s: &str) -> InstallMsg { InstallMsg::Line(s.into()) }
 
-    fn lines(s: &InstallState) -> Vec<&str> {
-        match s {
-            InstallState::Running { output, .. } | InstallState::Done { output, .. } => {
-                output.iter().map(|l| l.as_str()).collect()
-            }
-            InstallState::Idle => vec![],
-        }
+    fn lines(j: &Job) -> Vec<&str> { j.output.iter().map(|l| l.as_str()).collect() }
+
+    fn app_with_job() -> App {
+        let mut app = app_with(vec![]);
+        app.job = Some(running());
+        app
     }
 
     #[test]
     fn output_mentioning_failure_does_not_end_the_install() {
-        let mut s = running();
-        s.feed(line("Failed to init SDL priority manager: SDL not found"));
-        s.feed(line("Error! App '7' state is 0x202 after update job."));
-        assert!(matches!(s, InstallState::Running { .. }));
-        assert_eq!(lines(&s).len(), 3);
+        let mut j = running();
+        j.feed(line("Failed to init SDL priority manager: SDL not found"));
+        j.feed(line("Error! App '7' state is 0x202 after update job."));
+        assert!(j.running());
+        assert_eq!(lines(&j).len(), 3);
     }
 
     #[test]
     fn a_failed_result_ends_it_with_the_reason_last() {
-        let mut s = running();
-        s.feed(line("Logging in user 'x' to Steam Public...ERROR (Invalid Password)"));
-        assert!(!s.feed(InstallMsg::Finished(Err("steamcmd exited with 5 — run `noguisteam login`".into()))));
-        assert!(matches!(s, InstallState::Done { success: false, .. }));
-        assert!(lines(&s)[1].contains("Invalid Password"));
-        assert_eq!(lines(&s).last(), Some(&"❌ steamcmd exited with 5 — run `noguisteam login`"));
+        let mut j = running();
+        j.feed(line("Logging in user 'x' to Steam Public...ERROR (Invalid Password)"));
+        assert!(!j.feed(InstallMsg::Finished(Err("steamcmd exited with 5 — run `noguisteam login`".into()))));
+        assert_eq!(j.success, Some(false));
+        assert!(lines(&j)[1].contains("Invalid Password"));
+        assert_eq!(lines(&j).last(), Some(&"❌ steamcmd exited with 5 — run `noguisteam login`"));
     }
 
     #[test]
     fn a_successful_result_reports_a_reload() {
-        let mut s = running();
-        assert!(!s.feed(line("Update state (0x61) downloading")));
-        assert!(s.feed(InstallMsg::Finished(Ok("7 installed.".into()))));
-        assert!(matches!(s, InstallState::Done { success: true, .. }));
-        assert_eq!(lines(&s).last(), Some(&"✅ 7 installed."));
-    }
-
-    #[test]
-    fn only_a_finished_install_can_be_dismissed() {
-        let mut s = running();
-        assert!(!s.dismiss());
-        assert!(matches!(s, InstallState::Running { .. }));
-        s.feed(InstallMsg::Finished(Ok("7 installed.".into())));
-        assert!(s.dismiss());
-        assert!(matches!(s, InstallState::Idle));
-        assert!(!s.dismiss());
+        let mut j = running();
+        assert!(!j.feed(line("Success! App '7' fully installed.")));
+        assert!(j.feed(InstallMsg::Finished(Ok("7 installed.".into()))));
+        assert_eq!(j.success, Some(true));
+        assert_eq!(lines(&j).last(), Some(&"✅ 7 installed."));
     }
 
     #[test]
     fn steam_guard_waiting_is_shown_once() {
-        let mut s = running();
-        s.feed(line("Waiting for confirmation..."));
-        s.feed(line("Waiting for confirmation..."));
-        assert_eq!(lines(&s).iter().filter(|l| l.contains("📱")).count(), 1);
+        let mut j = running();
+        j.feed(line("Waiting for confirmation..."));
+        j.feed(line("Waiting for confirmation..."));
+        assert_eq!(lines(&j).iter().filter(|l| l.contains("📱")).count(), 1);
     }
 
     #[test]
     fn output_is_bounded() {
-        let mut s = running();
-        for i in 0..500 { s.feed(InstallMsg::Line(format!("progress {i}"))); }
-        assert_eq!(lines(&s).len(), INSTALL_OUTPUT_CAP);
-        assert_eq!(lines(&s).last(), Some(&"progress 499"));
+        let mut j = running();
+        for i in 0..500 { j.feed(line(&format!("progress {i}"))); }
+        assert_eq!(lines(&j).len(), INSTALL_OUTPUT_CAP);
+        assert_eq!(lines(&j).last(), Some(&"progress 499"));
+    }
+
+    #[test]
+    fn progress_is_read_from_steamcmd_output() {
+        let p = Progress::parse("Update state (0x61) downloading, progress: 5.72 (55438849 / 970035750)").unwrap();
+        assert_eq!((p.stage.as_str(), p.done, p.total), ("downloading", 55438849, 970035750));
+        assert_eq!(p.percent(), Some(5));
+        let p = Progress::parse("Update state (0x81) verifying update, progress: 27.22 (264012055 / 970035750)").unwrap();
+        assert_eq!(p.stage, "verifying update");
+        let p = Progress::parse("Update state (0x3) reconfiguring, progress: 0.00 (0 / 0)").unwrap();
+        assert_eq!(p.percent(), None);
+        assert_eq!(Progress::parse("Success! App '90' fully installed."), None);
+        assert_eq!(Progress::parse("Update state (0x61) downloading"), None);
+    }
+
+    #[test]
+    fn progress_moves_one_line_instead_of_adding_more() {
+        let mut j = running();
+        j.feed(line("Update state (0x61) downloading, progress: 1.00 (1 / 100)"));
+        j.feed(line("Update state (0x61) downloading, progress: 9.00 (9 / 100)"));
+        assert_eq!(lines(&j), ["Starting install for X…", "Update state (0x61) downloading, progress: 9.00 (9 / 100)"]);
+        assert_eq!(j.progress.unwrap().percent(), Some(9));
+    }
+
+    #[test]
+    fn esc_hides_a_running_install_and_i_brings_it_back() {
+        let mut app = app_with_job();
+        assert_eq!(app.popup_key(false), PopupKey::Handled, "other keys don't act behind the popup");
+        assert!(!app.job.as_ref().unwrap().hidden);
+        assert_eq!(app.popup_key(true), PopupKey::Handled);
+        assert_eq!(app.popup_key(true), PopupKey::NotOpen, "keys work again");
+        assert!(!app.dismiss_finished(), "a running job can't be cleared");
+        assert!(!app.show_job(8));
+        assert!(app.show_job(7));
+        assert_eq!(app.popup_key(false), PopupKey::Handled);
+    }
+
+    #[test]
+    fn a_job_that_ends_hidden_stays_hidden_until_cleared() {
+        let mut app = app_with_job();
+        app.popup_key(true);
+        app.feed_job(InstallMsg::Finished(Err("no space".into())));
+        assert_eq!(app.popup_key(false), PopupKey::NotOpen);
+        assert!(app.show_job(7), "a failure can be looked at");
+        assert_eq!(app.popup_key(false), PopupKey::Handled);
+        assert!(app.job.is_none(), "any key closes a finished job");
+
+        app.job = Some(running());
+        app.popup_key(true);
+        app.feed_job(InstallMsg::Finished(Ok("X installed.".into())));
+        assert!(!app.show_job(7), "nothing to look at: `i` acts on the game again");
+        assert!(app.dismiss_finished());
+        assert!(app.job.is_none());
+    }
+
+    #[test]
+    fn quitting_and_playing_ask_twice_only_while_a_job_runs() {
+        let mut app = app_with(vec![]);
+        assert!(app.confirmed(Confirm::Quit, None, String::new()));
+        app.job = Some(running());
+        assert!(!app.confirmed(Confirm::Quit, None, "sure?".into()));
+        assert_eq!(app.status_msg.as_deref(), Some("sure?"));
+        let previous = app.confirm.take();
+        assert!(!app.confirmed(Confirm::Play, previous, String::new()), "another key's warning doesn't count");
+        assert!(app.confirmed(Confirm::Quit, previous, String::new()));
     }
 }

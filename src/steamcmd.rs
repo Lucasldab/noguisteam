@@ -28,7 +28,7 @@ use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub struct CmdHome {
     /// Given to steamcmd as HOME.
@@ -140,6 +140,62 @@ pub enum Output<'a> {
 /// Restarts the Steam client, reporting progress through the callback.
 pub type Restart = Arc<dyn Fn(&dyn Fn(&str)) + Send + Sync>;
 
+/// Whether a game started by the Steam client is running.
+pub type Playing = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Stops an install that is running on another thread (quitting noguisteam).
+/// steamcmd keeps what it downloaded, so installing again resumes.
+#[derive(Clone, Default)]
+pub struct Stop(Arc<Mutex<StopState>>);
+
+#[derive(Default)]
+struct StopState {
+    requested: bool,
+    /// The running steamcmd, for installs only: an uninstall takes seconds
+    /// and is better finished than cut short.
+    child: Option<u32>,
+    killed: bool,
+}
+
+impl Stop {
+    pub fn request(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.requested = true;
+        s.kill();
+    }
+
+    fn requested(&self) -> bool {
+        self.0.lock().unwrap().requested
+    }
+
+    fn killed(&self) -> bool {
+        self.0.lock().unwrap().killed
+    }
+
+    fn started(&self, pid: u32) {
+        let mut s = self.0.lock().unwrap();
+        s.child = Some(pid);
+        if s.requested {
+            s.kill();
+        }
+    }
+
+    fn ended(&self) {
+        self.0.lock().unwrap().child = None;
+    }
+}
+
+impl StopState {
+    fn kill(&mut self) {
+        let Some(pid) = self.child.take() else { return };
+        self.killed = true;
+        let pid = pid.to_string();
+        // steamcmd.sh runs the real steamcmd as its child and doesn't pass signals on.
+        let _ = Command::new("pkill").args(["-TERM", "-P", &pid]).status();
+        let _ = Command::new("kill").args(["-TERM", &pid]).stderr(Stdio::null()).status();
+    }
+}
+
 /// Shown when steamcmd fails: the usual cause is no cached login yet.
 const LOGIN_HINT: &str = "if steamcmd needs to log in, run `noguisteam login` in a terminal once";
 
@@ -155,6 +211,7 @@ pub struct Steamcmd {
     /// An already installed steamcmd to share instead of a second copy.
     shared_binary: Option<PathBuf>,
     restart: Restart,
+    playing: Playing,
 }
 
 impl Steamcmd {
@@ -172,6 +229,7 @@ impl Steamcmd {
             home,
             shared_binary,
             restart: Arc::new(|say: &dyn Fn(&str)| crate::steam::restart_steam_if_running(say)),
+            playing: Arc::new(crate::steam::is_game_running),
         }
     }
 
@@ -188,13 +246,14 @@ impl Steamcmd {
     #[cfg(test)]
     fn with_restart(mut self, restart: Restart, shared_binary: Option<PathBuf>) -> Self {
         self.restart = restart;
+        self.playing = Arc::new(|| false);
         self.shared_binary = shared_binary;
         self
     }
 
     /// Runs `op`. Updates `db` for installs and uninstalls when given. The
     /// client restart happens once steamcmd was started, even when it failed.
-    pub fn run(&self, op: Op, db: Option<&Database>, out: Output) -> Result<()> {
+    pub fn run(&self, op: Op, db: Option<&Database>, out: Output, stop: &Stop) -> Result<()> {
         let home = CmdHome::new(self.home.clone());
         home.prepare(&self.steamlib, self.shared_binary.as_deref())?;
         if let Op::Uninstall(app_id) = op {
@@ -212,26 +271,51 @@ impl Steamcmd {
         };
 
         let status = match &out {
-            Output::Popup(tx) => run_streaming(cmd, tx),
+            Output::Popup(tx) => run_streaming(cmd, tx, matches!(op, Op::Install(_)).then_some(stop)),
             Output::Terminal => cmd.status(),
         };
         let result = status
             .with_context(|| self.launch_error(op))
-            .and_then(|status| self.finish(op, &home, status, db));
+            .and_then(|status| {
+                if stop.killed() {
+                    return Err(anyhow!("stopped — install it again to continue where it left off"));
+                }
+                self.finish(op, &home, status, db)
+            });
 
-        match &out {
-            Output::Popup(tx) => (self.restart)(&|line: &str| {
-                let _ = tx.send(InstallMsg::Line(line.to_string()));
-            }),
-            Output::Terminal => (self.restart)(&|line: &str| println!("{line}")),
+        let say = |line: &str| match &out {
+            Output::Popup(tx) => {
+                let _ = tx.send(InstallMsg::Note(line.to_string()));
+            }
+            Output::Terminal => println!("{line}"),
+        };
+        if self.wait_for_game(&say, stop) {
+            (self.restart)(&say);
         }
         result
+    }
+
+    /// Restarting the client would close a game being played, so wait until it
+    /// ends. False if noguisteam is quitting and the game is still running.
+    fn wait_for_game(&self, say: &dyn Fn(&str), stop: &Stop) -> bool {
+        if !(self.playing)() {
+            return true;
+        }
+        say("🎮 Waiting for your game to end before restarting Steam…");
+        while (self.playing)() {
+            if stop.requested() {
+                say("⚠️  Steam was not restarted: restart it after your game to get back online.");
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        true
     }
 
     /// Runs an install or uninstall on its own thread, then sends
     /// `InstallMsg::Finished` with "<name> installed." / "<name> uninstalled."
     /// or the error. Opens its own database connection from `db_path`.
-    pub fn spawn(&self, op: Op, name: String, db_path: PathBuf, tx: Sender<InstallMsg>) {
+    pub fn spawn(&self, op: Op, name: String, db_path: PathBuf, tx: Sender<InstallMsg>, stop: Stop) {
         let this = self.clone();
         std::thread::spawn(move || {
             let db = match Database::open(&db_path) {
@@ -247,7 +331,7 @@ impl Steamcmd {
                 Op::Login => "logged in",
             };
             let result = this
-                .run(op, Some(&db), Output::Popup(&tx))
+                .run(op, Some(&db), Output::Popup(&tx), &stop)
                 .map(|_| format!("{name} {done}."))
                 .map_err(|e| e.to_string());
             let _ = tx.send(InstallMsg::Finished(result));
@@ -316,14 +400,17 @@ impl Steamcmd {
 }
 
 /// Runs steamcmd with stdin closed, sending each cleaned stdout line to `tx`
-/// as it arrives, and returns its exit status.
-fn run_streaming(mut cmd: Command, tx: &Sender<InstallMsg>) -> std::io::Result<ExitStatus> {
+/// as it arrives, and returns its exit status. `stop` may end it early.
+fn run_streaming(mut cmd: Command, tx: &Sender<InstallMsg>, stop: Option<&Stop>) -> std::io::Result<ExitStatus> {
     use std::io::{BufRead, BufReader};
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null())
         .spawn()?;
+    if let Some(stop) = stop {
+        stop.started(child.id());
+    }
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let cleaned = sanitize_line(&line);
@@ -331,6 +418,10 @@ fn run_streaming(mut cmd: Command, tx: &Sender<InstallMsg>) -> std::io::Result<E
                 let _ = tx.send(InstallMsg::Line(cleaned));
             }
         }
+    }
+    // Before wait(): afterwards the pid may belong to another process.
+    if let Some(stop) = stop {
+        stop.ended();
     }
     child.wait()
 }
@@ -506,7 +597,7 @@ mod tests {
     fn lines(rx: &mpsc::Receiver<InstallMsg>) -> Vec<String> {
         rx.try_iter()
             .filter_map(|m| match m {
-                InstallMsg::Line(l) => Some(l),
+                InstallMsg::Line(l) | InstallMsg::Note(l) => Some(l),
                 _ => None,
             })
             .collect()
@@ -524,7 +615,7 @@ mod tests {
         let f = fixture("install", 0);
         let (tx, rx) = mpsc::channel();
         f.steamcmd
-            .run(Op::Install(42), None, Output::Popup(&tx))
+            .run(Op::Install(42), None, Output::Popup(&tx), &Stop::default())
             .unwrap();
 
         assert_eq!(
@@ -549,7 +640,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let err = f
             .steamcmd
-            .run(Op::Install(42), None, Output::Popup(&tx))
+            .run(Op::Install(42), None, Output::Popup(&tx), &Stop::default())
             .unwrap_err();
         assert!(err.to_string().contains("noguisteam login"), "{err}");
         assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
@@ -563,7 +654,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let err = f
             .steamcmd
-            .run(Op::Uninstall(42), None, Output::Popup(&tx))
+            .run(Op::Uninstall(42), None, Output::Popup(&tx), &Stop::default())
             .unwrap_err();
         assert!(err.to_string().contains("could not run"), "{err}");
         assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
@@ -575,7 +666,7 @@ mod tests {
         fs::write(f.lib.join("appmanifest_42.acf"), "from client").unwrap();
         let (tx, rx) = mpsc::channel();
         f.steamcmd
-            .run(Op::Uninstall(42), None, Output::Popup(&tx))
+            .run(Op::Uninstall(42), None, Output::Popup(&tx), &Stop::default())
             .unwrap();
 
         assert_eq!(
@@ -593,7 +684,7 @@ mod tests {
     #[test]
     fn login_uses_own_home_and_restarts() {
         let f = fixture("login", 0);
-        f.steamcmd.run(Op::Login, None, Output::Terminal).unwrap();
+        f.steamcmd.run(Op::Login, None, Output::Terminal, &Stop::default()).unwrap();
         assert_eq!(
             read(&f.dir, "home"),
             f.dir.join("cmdhome").display().to_string()
@@ -608,7 +699,7 @@ mod tests {
         let db_path = f.dir.join("games.db");
         let (tx, rx) = mpsc::channel();
         f.steamcmd
-            .spawn(Op::Install(42), "Portal".into(), db_path.clone(), tx);
+            .spawn(Op::Install(42), "Portal".into(), db_path.clone(), tx, Stop::default());
         let finished = rx
             .iter()
             .find_map(|m| match m {
@@ -628,9 +719,60 @@ mod tests {
             "-c",
             "echo 'Removing app'; echo; printf 'ERROR! no manifest\\r\\n'; exit 3",
         ]);
-        let status = run_streaming(c, &tx).unwrap();
+        let status = run_streaming(c, &tx, None).unwrap();
         assert_eq!(status.code(), Some(3));
         assert_eq!(lines(&rx), ["Removing app", "ERROR! no manifest"]);
+    }
+
+    #[test]
+    fn stopping_an_install_ends_steamcmd_and_still_restarts_the_client() {
+        let mut f = fixture("stop", 0);
+        // Like steamcmd.sh: the real work is in a child that must be stopped too.
+        f.steamcmd.binary = f.dir.join("slow");
+        fs::write(&f.steamcmd.binary, "#!/bin/sh\necho started\nsleep 30\nexit 0\n").unwrap();
+        fs::set_permissions(&f.steamcmd.binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stop = Stop::default();
+        let begun = std::time::Instant::now();
+        f.steamcmd.spawn(Op::Install(42), "Portal".into(), f.dir.join("games.db"), tx, stop.clone());
+        assert!(matches!(rx.recv(), Ok(InstallMsg::Line(l)) if l == "started"));
+        stop.request();
+        let end = rx.iter().find_map(|m| match m {
+            InstallMsg::Finished(r) => Some(r),
+            _ => None,
+        });
+        assert!(end.unwrap().unwrap_err().contains("stopped"));
+        assert!(begun.elapsed().as_secs() < 10, "the sleeping child was stopped");
+        assert!(!f.lib.join("appmanifest_42.acf").exists());
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_client_restart_waits_for_a_running_game() {
+        let mut f = fixture("playing", 0);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let (seen, restarts) = (checks.clone(), f.restarts.clone());
+        f.steamcmd.playing = Arc::new(move || {
+            assert_eq!(restarts.load(Ordering::SeqCst), 0, "restarted during the game");
+            seen.fetch_add(1, Ordering::SeqCst) < 2
+        });
+        let (tx, _rx) = mpsc::channel();
+        f.steamcmd.run(Op::Install(42), None, Output::Popup(&tx), &Stop::default()).unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn quitting_during_a_game_leaves_the_client_alone() {
+        let mut f = fixture("playing-quit", 0);
+        f.steamcmd.playing = Arc::new(|| true);
+        let (tx, rx) = mpsc::channel();
+        let stop = Stop::default();
+        stop.request();
+        // An uninstall is never cut short, so it still succeeds.
+        f.steamcmd.run(Op::Uninstall(42), None, Output::Popup(&tx), &stop).unwrap();
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 0);
+        assert!(lines(&rx).last().unwrap().contains("not restarted"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // ui.rs — Ratatui rendering
 
 use crate::cover::ImageRenderer;
-use crate::app::{App, InstallState, Tab, WishlistSort};
+use crate::app::{App, Job, Tab, WishlistSort};
 use crate::db::Game;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -144,7 +144,7 @@ pub fn draw(f: &mut Frame, app: &App, covers: &mut ImageRenderer) {
         .constraints([
             Constraint::Length(3),
             Constraint::Min(0),
-            Constraint::Length(2),
+            Constraint::Length(if app.job.is_some() { 3 } else { 2 }),
         ])
         .split(area);
 
@@ -158,8 +158,8 @@ pub fn draw(f: &mut Frame, app: &App, covers: &mut ImageRenderer) {
 
     draw_status(f, app, root[2]);
 
-    if matches!(&app.install_state, InstallState::Running { .. } | InstallState::Done { .. }) {
-        draw_install_popup(f, app, area);
+    if let Some(job) = app.job.as_ref().filter(|j| !j.hidden) {
+        draw_install_popup(f, job, area);
     }
     if app.show_help {
         draw_help(f, area);
@@ -183,16 +183,71 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
 // ─────────────────────────────────────────────
 // Status bar
 // ─────────────────────────────────────────────
-/// Two lines: the latest status message (blank when there is none), then the
-/// key hints for the current tab, which are always visible.
+/// The latest status message (blank when there is none), the install's
+/// progress if there is one, then the key hints for the current tab.
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let keybinds: &str = key_hints(app);
     let msg = app.status_msg.as_deref().unwrap_or("");
-    let lines = vec![
+    let mut lines = vec![
         Line::from(Span::styled(format!(" {msg}"), Style::default().fg(ok()))),
         Line::from(Span::styled(keybinds, Style::default().fg(dim()))),
     ];
+    if let Some(job) = &app.job { lines.insert(1, job_line(job)); }
     f.render_widget(Paragraph::new(lines), area);
+}
+
+/// ` ⇣ Cursemark  ━━━━━━━━━━━━────────  58%  downloading  2.1 GB / 3.6 GB`
+fn job_line(job: &Job) -> Line<'static> {
+    const BAR: usize = 20;
+    let name = shorten(&job.name, 30);
+    match job.success {
+        Some(true)  => return Line::from(Span::styled(
+            format!(" ✅ {name} {}  ·  Esc clears", if job.uninstall { "uninstalled" } else { "installed" }), Style::default().fg(ok()))),
+        Some(false) => return Line::from(Span::styled(
+            format!(" ❌ {name} failed  ·  i on it in the Library shows why  ·  Esc clears"), Style::default().fg(err()))),
+        None => {}
+    }
+    let mut spans = vec![Span::styled(
+        format!(" {} {name}  ", if job.uninstall { "✕" } else { "⇣" }),
+        Style::default().fg(accent()).add_modifier(Modifier::BOLD),
+    )];
+    let dimmed = Style::default().fg(dim());
+    match (&job.note, &job.progress) {
+        (Some(note), _) => spans.push(Span::styled(note.clone(), dimmed)),
+        (None, Some(p)) => match p.percent() {
+            Some(pct) => {
+                let full = pct as usize * BAR / 100;
+                spans.push(Span::styled("━".repeat(full), Style::default().fg(accent())));
+                spans.push(Span::styled("─".repeat(BAR - full), dimmed));
+                spans.push(Span::raw(format!(" {pct:>3}%")));
+                spans.push(Span::styled(
+                    format!("  {}  {} / {}", p.stage, crate::steam::human_bytes(p.done), crate::steam::human_bytes(p.total)), dimmed));
+            }
+            // steamcmd says "unknown" once it is done with the files.
+            None if p.stage == "unknown" => spans.push(Span::styled("finishing…", dimmed)),
+            None => spans.push(Span::styled(format!("{}…", p.stage), dimmed)),
+        },
+        (None, None) if job.uninstall => spans.push(Span::styled("uninstalling…", dimmed)),
+        (None, None) => spans.push(Span::styled("signing in to steamcmd…", dimmed)),
+    }
+    Line::from(spans)
+}
+
+/// The newest lines that fit once wrapped. Words wrap early, so a row is
+/// counted a little narrower than it is.
+fn last_lines(lines: &[String], width: u16, height: u16) -> &[String] {
+    let row = usize::from(width).saturating_sub(10).max(1);
+    let mut rows = 0;
+    let fit = lines.iter().rev().take_while(|l| {
+        rows += l.chars().count().div_ceil(row).max(1);
+        rows <= usize::from(height)
+    }).count();
+    &lines[lines.len() - fit.max(1).min(lines.len())..]
+}
+
+fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { return s.to_string(); }
+    s.chars().take(max - 1).chain(['…']).collect()
 }
 
 /// Key hints for the active tab.
@@ -234,11 +289,20 @@ fn draw_game_list(f: &mut Frame, app: &App, area: Rect) {
     // Game list
     let items: Vec<ListItem> = app.filtered.iter().map(|&i| {
         let g = &app.games[i];
-        let (icon, icon_color) = if g.installed { ("● ", ok()) } else { ("○ ", dim()) };
-        ListItem::new(Line::from(vec![
+        let installing = app.job.as_ref().filter(|j| j.app_id == g.app_id && j.running() && !j.uninstall);
+        let (icon, icon_color) = match installing {
+            Some(_)             => ("⇣ ", accent()),
+            None if g.installed => ("● ", ok()),
+            None                => ("○ ", dim()),
+        };
+        let mut spans = vec![
             Span::styled(icon, Style::default().fg(icon_color)),
             Span::raw(g.name.as_str()),
-        ]))
+        ];
+        if let Some(pct) = installing.and_then(|j| j.progress.as_ref()?.percent()) {
+            spans.push(Span::styled(format!("  {pct}%"), Style::default().fg(accent())));
+        }
+        ListItem::new(Line::from(spans))
     }).collect();
 
     let title = if app.filtered.len() == app.games.len() {
@@ -557,7 +621,7 @@ const HELP: &[(&str, &str)] = &[
     ("j / k  ↓ / ↑", "move"),
     ("/", "search as you type (Enter or Esc to stop)"),
     ("Esc", "clear the search and the status message"),
-    ("i", "install the selected game (steamcmd)"),
+    ("i", "install the selected game, or show its running install"),
     ("u", "uninstall the selected game"),
     ("p", "play (launches through Steam)"),
     ("l", "sync the library from Steam"),
@@ -573,6 +637,7 @@ const HELP: &[(&str, &str)] = &[
     ("s", "sort: best deal → discount → price"),
     ("o", "open the store page in the browser"),
     ("#", "Install popup"),
+    ("Esc", "hide it; the install goes on in the background"),
     ("any key", "close it once the install has finished"),
 ];
 
@@ -608,34 +673,25 @@ fn draw_help(f: &mut Frame, area: Rect) {
 // ─────────────────────────────────────────────
 // Install progress popup
 // ─────────────────────────────────────────────
-fn draw_install_popup(f: &mut Frame, app: &App, area: Rect) {
+fn draw_install_popup(f: &mut Frame, job: &Job, area: Rect) {
     let popup = centered_rect(70, 60, area);
     f.render_widget(Clear, popup);
 
-    let (title, lines, border_color) = match &app.install_state {
-        InstallState::Running { app_id, output } => (
-            format!(" Installing AppID {} ", app_id),
-            output.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-            accent(),
-        ),
-        InstallState::Done { app_id, success, output } => (
-            format!(" AppID {} — {} ", app_id, if *success { "Done ✅" } else { "Failed ❌" }),
-            output.iter().map(|s| s.as_str()).chain(["", "Press any key to close."]).collect(),
-            if *success { ok() } else { err() },
-        ),
-        InstallState::Idle => return,
+    let name = &job.name;
+    let (title, hint, border_color) = match job.success {
+        None if job.uninstall => (format!(" Uninstalling {name} "), " Esc: hide ", accent()),
+        None                  => (format!(" Installing {name} "),   " Esc: hide, the install goes on ", accent()),
+        Some(true)            => (format!(" {name} — Done ✅ "),    " Any key: close ", ok()),
+        Some(false)           => (format!(" {name} — Failed ❌ "),  " Any key: close ", err()),
     };
 
-    let inner_height = popup.height.saturating_sub(2) as usize;
-    let display: Vec<Line> = lines.iter()
-        .rev().take(inner_height).rev()
-        .map(|l| Line::from(*l))
-        .collect();
+    let display: Vec<Line> = last_lines(&job.output, popup.width.saturating_sub(2), popup.height.saturating_sub(2))
+        .iter().map(|l| Line::from(l.as_str())).collect();
 
     f.render_widget(
         Paragraph::new(display)
             .wrap(Wrap { trim: true })
-            .block(Block::default().borders(Borders::ALL).title(title)
+            .block(Block::default().borders(Borders::ALL).title(title).title_bottom(hint)
                 .border_style(Style::default().fg(border_color))),
         popup,
     );
@@ -829,6 +885,40 @@ fn time_left(end: u64, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_progress_line_follows_the_install() {
+        let mut job = Job::new(7, "X".into(), false, vec![]);
+        assert_eq!(job_line(&job).to_string(), " ⇣ X  signing in to steamcmd…");
+        let mut at = |s: &str| {
+            job.feed(crate::app::InstallMsg::Line(format!("Update state (0x61) {s}")));
+            job_line(&job).to_string()
+        };
+        assert_eq!(at("reconfiguring, progress: 0.00 (0 / 0)"), " ⇣ X  reconfiguring…");
+        let line = at("downloading, progress: 50.00 (1073741824 / 2147483648)");
+        assert!(line.starts_with(" ⇣ X  ━━━━━━━━━━──────────  50%  downloading  "), "{line}");
+        assert_eq!(at("unknown, progress: 0.00 (0 / 0)"), " ⇣ X  finishing…");
+        job.feed(crate::app::InstallMsg::Finished(Err("no space".into())));
+        assert!(job_line(&job).to_string().contains("X failed"));
+    }
+
+    #[test]
+    fn the_popup_always_shows_the_newest_line() {
+        let mut output: Vec<String> = (0..30).map(|i| format!("{i} {}", "long words here ".repeat(12))).collect();
+        output.push("newest".into());
+        let mut job = Job::new(7, "X".into(), false, output);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| draw_install_popup(f, &job, f.area())).unwrap();
+        assert!(term.backend().to_string().contains("newest"));
+        job.output.clear();
+        term.draw(|f| draw_install_popup(f, &job, f.area())).unwrap();
+    }
+
+    #[test]
+    fn long_names_are_shortened_by_characters() {
+        assert_eq!(shorten("Ação", 4), "Ação");
+        assert_eq!(shorten("Açãozinha", 4), "Açã…");
+    }
 
     #[test]
     fn prices_use_the_symbol_of_their_currency() {

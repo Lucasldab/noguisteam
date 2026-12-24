@@ -167,7 +167,7 @@ fn parse_loginusers(text: &str) -> Option<(String, String)> {
 pub fn login(steamcmd: &crate::steamcmd::Steamcmd, username: &str) -> Result<()> {
     println!("Logging in to steamcmd as {username}. It will ask for your password and Steam Guard code;");
     println!("after this, installs and uninstalls use the cached login.\n");
-    steamcmd.run(crate::steamcmd::Op::Login, None, crate::steamcmd::Output::Terminal)?;
+    steamcmd.run(crate::steamcmd::Op::Login, None, crate::steamcmd::Output::Terminal, &Default::default())?;
     println!("\nDone. Start noguisteam to install games.");
     Ok(())
 }
