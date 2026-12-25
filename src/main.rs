@@ -3,6 +3,7 @@
 mod app;
 mod cover;
 mod db;
+mod launch;
 mod setup;
 mod steam;
 mod steamcmd;
@@ -187,6 +188,8 @@ fn run(
     let (wishlist_tx, wishlist_rx) = mpsc::channel::<Result<Vec<WishlistEntry>, String>>();
     let (sync_tx, sync_rx)         = mpsc::channel::<Result<usize, String>>();
 
+    let launches = launch::Launches::new();
+
     // ── Hydrate wishlist from on-disk cache; auto-refresh if stale (>6h) ──
     const WISHLIST_TTL_SECS: u64 = 6 * 3600;
     if let Some((entries, age)) = db.load_wishlist_cache::<WishlistEntry>() {
@@ -251,6 +254,12 @@ fn run(
                 Ok(n)  => { let _ = app.reload_games(db); app.set_status(format!("Synced — {} games.", n)); }
                 Err(e) => app.set_status(format!("Sync failed: {}", e)),
             }
+        }
+
+        // ── What became of the last launch ───
+        if let Some(text) = launches.message() {
+            dirty = true;
+            app.set_status(text);
         }
 
         // ── Force full redraw if flagged ─────
@@ -324,7 +333,7 @@ fn run(
             if quit { continue; }
 
             match app.active_tab {
-                Tab::Library  => handle_library(key, previous, app, db_path, config, installs, sync_tx.clone(), http),
+                Tab::Library  => handle_library(key, previous, app, db_path, config, installs, &launches, sync_tx.clone(), http),
                 Tab::Wishlist => handle_wishlist(key, app, config, db_path, http, wishlist_tx.clone()),
                 Tab::Stats    => {}
             }
@@ -370,6 +379,7 @@ fn handle_library(
     db_path:          &Path,
     config:           &steam::SteamConfig,
     installs:         &Installs,
+    launches:         &launch::Launches,
     sync_tx:          mpsc::Sender<Result<usize, String>>,
     http:             &reqwest::blocking::Client,
 ) {
@@ -434,12 +444,8 @@ fn handle_library(
                 if !app.confirmed(Confirm::Play, previous, warning.into()) {
                     return;
                 }
-                let _ = std::process::Command::new("steam")
-                    .args(["-silent", &format!("steam://run/{}", game.app_id)])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
                 app.set_status(format!("Launching {}…", game.name));
+                launches.start(game.app_id, game.name, &config.steamlib);
                 app.needs_clear = true;
             }
         }

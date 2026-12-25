@@ -663,9 +663,22 @@ mod tests {
         // A game the library doesn't know about is not an error here.
         h.lend_manifest(7, &lib).unwrap();
     }
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
+
+    /// Writes a stand-in program through another process: a test thread that
+    /// starts something meanwhile would inherit our open file, and Linux
+    /// refuses to run a file still open for writing ("Text file busy").
+    fn script(path: &Path, text: &str) {
+        let ok = Command::new("sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .arg(text)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
 
     /// A scratch directory with a fake steamcmd and a library. The fake
     /// records its HOME and arguments, prints some output and, for
@@ -683,7 +696,7 @@ mod tests {
         let lib = dir.join("Steam/steamapps");
         fs::create_dir_all(&lib).unwrap();
         let bin = dir.join("fake-steamcmd");
-        fs::write(&bin, format!(
+        script(&bin, &format!(
             "#!/bin/sh\n\
              echo \"$HOME\" > \"{log}/home\"\n\
              echo \"$@\" > \"{log}/args\"\n\
@@ -693,8 +706,7 @@ mod tests {
              case \"$*\" in *app_update*) echo acf > \"$HOME/.steam/steamapps/appmanifest_42.acf\";; esac\n\
              exit {exit_code}\n",
             log = dir.display(),
-        )).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        ));
 
         let restarts = Arc::new(AtomicUsize::new(0));
         let counter = restarts.clone();
@@ -914,9 +926,8 @@ mod tests {
         let left = f.dir.join("left.acf");
         fs::write(&left, "\"AppState\"\n{\n\t\"UpdateResult\"\t\t\"12\"\n\
             \t\"BytesToStage\"\t\t\"3221225472\"\n\t\"BytesStaged\"\t\t\"1073741824\"\n}\n").unwrap();
-        fs::write(&f.steamcmd.binary, format!(
-            "#!/bin/sh\ncat '{}' > \"$HOME/.steam/steamapps/appmanifest_42.acf\"\nexit 8\n", left.display())).unwrap();
-        fs::set_permissions(&f.steamcmd.binary, fs::Permissions::from_mode(0o755)).unwrap();
+        script(&f.steamcmd.binary, &format!(
+            "#!/bin/sh\ncat '{}' > \"$HOME/.steam/steamapps/appmanifest_42.acf\"\nexit 8\n", left.display()));
         let (tx, _rx) = mpsc::channel();
         let install = |f: &Fixture| f.steamcmd
             .run(Op::Install(42), None, Output::Popup(&tx), &Stop::default())
@@ -925,7 +936,7 @@ mod tests {
         assert!(err.starts_with("not enough disk space: it needs 2.0 GB and "), "{err}");
 
         // The next attempt fails before steamcmd touches the manifest.
-        fs::write(&f.steamcmd.binary, "#!/bin/sh\nexit 5\n").unwrap();
+        script(&f.steamcmd.binary, "#!/bin/sh\nexit 5\n");
         let old = SystemTime::now() - std::time::Duration::from_secs(60);
         fs::File::open(f.dir.join("cmdhome/.steam/steamapps/appmanifest_42.acf")).unwrap().set_modified(old).unwrap();
         assert!(install(&f).contains("noguisteam login"));
@@ -936,8 +947,7 @@ mod tests {
         let mut f = fixture("stop", 0);
         // Like steamcmd.sh: the real work is in a child that must be stopped too.
         f.steamcmd.binary = f.dir.join("slow");
-        fs::write(&f.steamcmd.binary, "#!/bin/sh\necho started\nsleep 30\nexit 0\n").unwrap();
-        fs::set_permissions(&f.steamcmd.binary, fs::Permissions::from_mode(0o755)).unwrap();
+        script(&f.steamcmd.binary, "#!/bin/sh\necho started\nsleep 30\nexit 0\n");
         let (tx, rx) = mpsc::channel();
         let stop = Stop::default();
         let begun = std::time::Instant::now();
