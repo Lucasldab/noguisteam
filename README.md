@@ -91,6 +91,8 @@ noguisteam login    # cache the steamcmd login (once, or when it expires)
 * `u` — uninstall selected game, or take it out of the queue
 * `p` — launch via Steam. The status line follows along: what Steam updates first (often Proton), when the
   game is running, or that Steam gave up. On Hyprland it then takes you to the game's window; `p` on a running game does the same.
+* `o` — edit the launch options (what Steam has under Properties). Saving restarts Steam, so it waits for games and
+  installs to finish; the previous settings file is kept as `localconfig.vdf.noguisteam`
 * `l` — sync library from Steam Web API
 
 ### Wishlist
@@ -124,6 +126,7 @@ Linux build, and the Steam Deck rating. Narrow windows hide some columns.
 * `src/main.rs` — entry point, event loop, key dispatch
 * `src/setup.rs` — file locations, first-run settings, `login` command
 * `src/launch.rs` — follows a launch through Steam's logs to the game's window
+* `src/options.rs` — reads and changes launch options in Steam's settings file
 * `src/app.rs` — app state (tabs, selection, install state, wishlist)
 * `src/ui.rs` — ratatui rendering
 * `src/steam.rs` — SteamCMD + Steam Web API + ITAD integration

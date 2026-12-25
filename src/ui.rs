@@ -161,6 +161,9 @@ pub fn draw(f: &mut Frame, app: &App, covers: &mut ImageRenderer) {
     if let Some(job) = app.popup_job() {
         draw_install_popup(f, job, area);
     }
+    if let Some(editor) = &app.options {
+        draw_options(f, editor, area);
+    }
     if app.show_help {
         draw_help(f, area);
     }
@@ -305,7 +308,7 @@ fn key_hints(app: &App) -> &'static str {
         Tab::Library | Tab::Wishlist if app.search_mode =>
             " ESC: Cancel search  |  Type to filter",
         Tab::Library =>
-           " i install · u uninstall · p play · / search · l sync · ? keys",
+           " i install · u uninstall · p play · o options · / search · l sync · ? keys",
         Tab::Wishlist =>
            " / search · l low · d Deck · m price · ] [ shots · s sort · o open · r refresh · ? keys",
         Tab::Stats =>
@@ -690,6 +693,7 @@ const HELP: &[(&str, &str)] = &[
     ("i", "install (queued if one is running), or show its output"),
     ("u", "uninstall, or take it out of the queue"),
     ("p", "play (launches through Steam)"),
+    ("o", "launch options (saving restarts Steam)"),
     ("l", "sync the library from Steam"),
     ("#", "Wishlist"),
     ("l", "only games at their lowest Steam price"),
@@ -732,6 +736,47 @@ fn draw_help(f: &mut Frame, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(accent()));
     f.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+// ─────────────────────────────────────────────
+// Launch options popup (`o`)
+// ─────────────────────────────────────────────
+fn draw_options(f: &mut Frame, editor: &crate::options::Editor, area: Rect) {
+    let width = 90.min(area.width);
+    let height = 5.min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    f.render_widget(Clear, popup);
+    let room = usize::from(width.saturating_sub(5)).max(1);
+    let lines = vec![
+        input_line(&editor.text, editor.cursor, room),
+        Line::from(""),
+        Line::from(Span::styled(" Example: PROTON_USE_WINED3D=1 %command%   (empty = none)", Style::default().fg(dim()))),
+    ];
+    f.render_widget(
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL)
+            .title(format!(" Launch options of {} ", shorten(&editor.name, 50)))
+            .title_bottom(" Enter: save, Steam restarts · Esc: cancel ")
+            .border_style(Style::default().fg(accent()))),
+        popup,
+    );
+}
+
+/// The part of the text around the cursor that fits, with the cursor marked.
+fn input_line(text: &str, cursor: usize, room: usize) -> Line<'static> {
+    let chars: Vec<char> = text.chars().chain([' ']).collect();
+    let start = (cursor + 1).saturating_sub(room);
+    let end = chars.len().min(start + room);
+    let part = |r: std::ops::Range<usize>| chars[r].iter().collect::<String>();
+    Line::from(vec![
+        Span::raw(format!(" {}", part(start..cursor))),
+        Span::styled(part(cursor..cursor + 1), Style::default().add_modifier(Modifier::REVERSED)),
+        Span::raw(part(cursor + 1..end)),
+    ])
 }
 
 // ─────────────────────────────────────────────
@@ -990,6 +1035,20 @@ mod tests {
         assert_eq!(text(std::slice::from_ref(&b), 0), " ✅ B installed  ·  Esc clears");
         assert!(text(&[b.clone(), b.clone()], 0).contains("all 2 done"));
         assert!(text(&[a, b], 0).contains("A failed"), "a later success doesn't hide it");
+    }
+
+    #[test]
+    fn the_options_line_scrolls_with_the_cursor() {
+        let shown = |cursor| input_line("abcdef", cursor, 4).to_string();
+        assert_eq!([shown(0), shown(3), shown(6)], [" abcd", " abcd", " def "]);
+        assert_eq!(input_line("", 0, 4).to_string(), "  ");
+
+        let editor = crate::options::Editor::new(7, "X".into(), "A=1 %command%".into());
+        for (w, h) in [(100, 30), (20, 4), (3, 2)] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw_options(f, &editor, f.area())).unwrap();
+            if w == 100 { assert!(term.backend().to_string().contains(" A=1 %command%")); }
+        }
     }
 
     #[test]

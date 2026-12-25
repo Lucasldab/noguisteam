@@ -179,10 +179,32 @@ fn is_game_launch(cmdline: &[u8]) -> bool {
 /// restart also makes the client re-scan `steamapps/`, so an installed or
 /// removed game shows up in the library. `say` reports progress to the user.
 pub fn restart_steam_if_running(say: &dyn Fn(&str)) {
-    if !is_steam_running() {
-        return;
+    if is_steam_running() {
+        say("🔄 Restarting Steam so it logs back in and sees any change…");
+        while_steam_is_stopped(|_| ());
     }
-    say("🔄 Restarting Steam so it logs back in and sees any change…");
+}
+
+/// Changes a game's launch options with the client stopped, and starts it
+/// again if it was running, whether or not the change worked.
+pub fn set_launch_options(file: &Path, app_id: u32, options: &str) -> Result<()> {
+    if is_game_running() {
+        return Err(anyhow!("a game is running — close it first, Steam has to restart"));
+    }
+    while_steam_is_stopped(|stopped| {
+        if !stopped {
+            return Err(anyhow!("Steam did not stop, so nothing was changed"));
+        }
+        crate::options::write(file, app_id, options)
+    })
+}
+
+/// Shuts the client down if it is running, does `work`, and starts it again.
+/// `work` is told whether the client really stopped.
+fn while_steam_is_stopped<T>(work: impl FnOnce(bool) -> T) -> T {
+    if !is_steam_running() {
+        return work(true);
+    }
     let env = running_client_env();
 
     let _ = Command::new("steam")
@@ -196,6 +218,7 @@ pub fn restart_steam_if_running(say: &dyn Fn(&str)) {
     while is_steam_running() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+    let done = work(!is_steam_running());
 
     // Its own process group, so quitting noguisteam or closing its terminal leaves Steam running.
     use std::os::unix::process::CommandExt;
@@ -207,6 +230,7 @@ pub fn restart_steam_if_running(say: &dyn Fn(&str)) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+    done
 }
 
 

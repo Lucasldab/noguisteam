@@ -4,6 +4,7 @@ mod app;
 mod cover;
 mod db;
 mod launch;
+mod options;
 mod setup;
 mod steam;
 mod steamcmd;
@@ -189,6 +190,7 @@ fn run(
     let (sync_tx, sync_rx)         = mpsc::channel::<Result<usize, String>>();
 
     let launches = launch::Launches::new();
+    let (options_tx, options_rx) = mpsc::channel::<String>();
 
     // ── Hydrate wishlist from on-disk cache; auto-refresh if stale (>6h) ──
     const WISHLIST_TTL_SECS: u64 = 6 * 3600;
@@ -262,6 +264,13 @@ fn run(
             app.set_status(text);
         }
 
+        // ── Launch options saved, or not ─────
+        if let Ok(text) = options_rx.try_recv() {
+            dirty = true;
+            app.saving_options = false;
+            app.set_status(text);
+        }
+
         // ── Force full redraw if flagged ─────
         if app.needs_clear {
             app.needs_clear = false;
@@ -284,6 +293,10 @@ fn run(
         let ev = event::read()?;
         dirty = !matches!(ev, Event::Mouse(_)); // nothing reacts to the mouse
         if let Event::Key(key) = ev {
+            if app.options.is_some() {
+                handle_options(key, app, config, &options_tx);
+                continue;
+            }
             let previous = app.confirm.take();
             let after_g  = std::mem::take(&mut app.pending_g);
             // Help popup: any key closes it.
@@ -329,7 +342,15 @@ fn run(
                 _ => {}
             }
 
-            if app.should_quit { break; }
+            if app.should_quit {
+                // Steam is stopped for a moment; don't leave it that way.
+                if app.saving_options {
+                    app.set_status("Waiting for Steam to start again…");
+                    term.draw(|f| ui::draw(f, app, renderer))?;
+                    let _ = options_rx.recv_timeout(Duration::from_secs(60));
+                }
+                break;
+            }
             if quit { continue; }
 
             match app.active_tab {
@@ -439,6 +460,10 @@ fn handle_library(
             }
         }
         KeyCode::Char('p') | KeyCode::Char('P') => {
+            if app.saving_options {
+                app.set_status("Steam is restarting to save the launch options, one moment…");
+                return;
+            }
             if let Some(game) = app.selected_game().cloned() {
                 let warning = "steamcmd has signed Steam out, so achievements may not count — p again plays anyway.";
                 if !app.confirmed(Confirm::Play, previous, warning.into()) {
@@ -447,6 +472,20 @@ fn handle_library(
                 app.set_status(format!("Launching {}…", game.name));
                 launches.start(game.app_id, game.name, &config.steamlib);
                 app.needs_clear = true;
+            }
+        }
+        KeyCode::Char('o') | KeyCode::Char('O') => {
+            if app.saving_options {
+                app.set_status("Steam is restarting to save the launch options, one moment…");
+                return;
+            }
+            let Some(game) = app.selected_game().cloned() else { return };
+            match options::settings_file(&config.steamlib, &config.steam_id)
+                .ok_or_else(|| anyhow::anyhow!("STEAM_ID is not a valid id"))
+                .and_then(|file| options::read(&file, game.app_id))
+            {
+                Ok(text) => app.options = Some(options::Editor::new(game.app_id, game.name, text)),
+                Err(e)   => app.set_status(format!("No launch options: {e}")),
             }
         }
         KeyCode::Char('l') | KeyCode::Char('L') => {
@@ -472,6 +511,41 @@ fn handle_library(
             app.clear_status();
         }
         _ => {}
+    }
+}
+
+/// Keys while the launch options are open.
+fn handle_options(key: crossterm::event::KeyEvent, app: &mut App, config: &steam::SteamConfig, tx: &mpsc::Sender<String>) {
+    let Some(editor) = app.options.as_mut() else { return };
+    match key.code {
+        KeyCode::Esc => app.options = None,
+        KeyCode::Enter => {
+            if !editor.changed() {
+                app.options = None;
+            } else if app.saving_options {
+                app.set_status("Still saving the last launch options, one moment…");
+            } else if app.queue.active() {
+                app.set_status("An install is running and Steam has to restart — press Enter again when it is done.");
+            } else if steam::is_game_running() {
+                app.set_status("A game is running and Steam has to restart — close it, then press Enter again.");
+            } else if let Some(file) = options::settings_file(&config.steamlib, &config.steam_id) {
+                let Some(editor) = app.options.take() else { return };
+                app.saving_options = true;
+                app.set_status(format!("Saving the launch options of {} (Steam restarts)…", editor.name));
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    let text = editor.text.trim();
+                    let _ = tx.send(match steam::set_launch_options(&file, editor.app_id, text) {
+                        Ok(()) if text.is_empty() => format!("{} has no launch options now.", editor.name),
+                        Ok(())                    => format!("Launch options of {} saved.", editor.name),
+                        Err(e)                    => format!("Launch options of {} not saved: {e}", editor.name),
+                    });
+                });
+            }
+        }
+        // Ctrl with a letter types nothing.
+        KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {}
+        code => editor.key(code),
     }
 }
 
@@ -586,6 +660,10 @@ fn spawn_wishlist_fetch(
 /// Starts an install or uninstall with its popup open, or queues it quietly
 /// if another one is running.
 fn start(app: &mut App, config: &steam::SteamConfig, db_path: &Path, installs: &Installs, task: Task) {
+    if app.saving_options {
+        app.set_status("Steam is restarting to save the launch options, one moment…");
+        return;
+    }
     let (app_id, name) = (task.app_id, task.name.clone());
     app.forget_job(app_id);
     let starts_now = Steamcmd::from_config(config)

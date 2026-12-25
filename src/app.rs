@@ -350,6 +350,11 @@ pub struct App {
     pub wishlist_filter: WishlistFilter,
     pub wishlist_loading: bool,
 
+    // Launch options
+    pub options:        Option<crate::options::Editor>,
+    /// Steam is being restarted to save them.
+    pub saving_options: bool,
+
     // Library sync
     pub sync_loading:  bool,
 
@@ -430,6 +435,8 @@ impl App {
             wishlist_sort:    WishlistSort::Deal,
             wishlist_filter:  WishlistFilter::default(),
             wishlist_loading: false,
+            options:          None,
+            saving_options:   false,
             sync_loading:     false,
             steamlib,
             stats_dirty:      true,
