@@ -512,6 +512,7 @@ fn draw_wishlist(f: &mut Frame, app: &App, covers: &mut ImageRenderer, area: Rec
         WishlistSort::Deal     => "Deal",
         WishlistSort::Discount => "Discount",
         WishlistSort::Price    => "Price",
+        WishlistSort::Reviews  => "Reviews",
     };
 
     let sym = app.wishlist.first().map_or(String::new(), |e| currency_symbol(&e.currency));
@@ -702,7 +703,7 @@ const HELP: &[(&str, &str)] = &[
     ("m", "max price: 20 → 50 → 100 → any"),
     ("Esc", "clear the search, filters and status message"),
     ("r", "refresh sales from IsThereAnyDeal"),
-    ("s", "sort: best deal → discount → price"),
+    ("s", "sort: best deal → discount → price → reviews"),
     ("o", "open the store page in the browser"),
     ("#", "Install popup"),
     ("Esc", "hide it; the install goes on in the background"),

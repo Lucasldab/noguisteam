@@ -376,6 +376,8 @@ pub enum WishlistSort {
     Deal,
     Discount,
     Price,
+    /// Best reviewed first: see `WishlistEntry::review_score`.
+    Reviews,
 }
 
 /// Highest prices offered by the max-price filter, in the store's currency.
@@ -616,6 +618,8 @@ impl App {
                                           .then(b.discount_percent.cmp(&a.discount_percent))),
             WishlistSort::Discount => self.wishlist.sort_by_key(|e| std::cmp::Reverse(e.discount_percent)),
             WishlistSort::Price    => self.wishlist.sort_by(|a, b| a.current_price.total_cmp(&b.current_price)),
+            WishlistSort::Reviews  => self.wishlist.sort_by(|a, b| b.review_pct.is_some().cmp(&a.review_pct.is_some())
+                                          .then(b.review_score().total_cmp(&a.review_score()))),
         }
         self.filter_wishlist();
     }
@@ -718,6 +722,21 @@ mod tests {
             entry("not on sale",        0, 100.0, 90),
         ]);
         assert_eq!(shown(&app), ["good deal", "badly reviewed", "small markdown", "far above its low", "not on sale"]);
+    }
+
+    #[test]
+    fn review_sort_weighs_the_number_of_reviews() {
+        let reviewed = |name: &str, pct, count| WishlistEntry { review_count: count, ..entry(name, 50, 50.0, pct) };
+        let mut app = app_with(vec![
+            WishlistEntry { review_pct: None, review_count: 0, ..entry("unreviewed", 90, 10.0, 0) },
+            reviewed("bad",             30, 5_000),
+            reviewed("perfect but few", 100, 5),
+            reviewed("loved",           96, 50_000),
+            reviewed("good",            85, 5_000),
+        ]);
+        app.wishlist_sort = WishlistSort::Reviews;
+        app.sort_wishlist();
+        assert_eq!(shown(&app), ["loved", "good", "perfect but few", "bad", "unreviewed"]);
     }
 
     #[test]

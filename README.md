@@ -9,7 +9,7 @@ Built in Rust with [ratatui](https://github.com/ratatui-org/ratatui). Steam clie
 ## Features
 
 * Library tab — install / uninstall / launch games, incremental search, cover art preview.
-* Wishlist tab — fetch active sales via [IsThereAnyDeal](https://isthereanydeal.com), sort by deal quality / discount / price, open store page.
+* Wishlist tab — fetch active sales via [IsThereAnyDeal](https://isthereanydeal.com), sort by deal quality / discount / price / reviews, open store page.
 * Local SQLite cache of your Steam library.
 * Installs run in the background: hide the popup with `Esc` and a progress line stays visible on every tab. Further installs queue up; Steam restarts once, after the last one.
 * Async wishlist fetches — UI stays responsive.
@@ -104,7 +104,7 @@ noguisteam login    # cache the steamcmd login (once, or when it expires)
 * `]` / `[` — next / previous screenshot
 * `Esc` — clear the search and all filters
 * `r` — fetch / refresh sales
-* `s` — cycle sort (Best Deal → Discount → Price)
+* `s` — cycle sort (Best Deal → Discount → Price → Reviews)
 * `o` — open store page in browser
 * `↑` / `↓` or `k` / `j` — navigate
 * `gg` / `G` — jump to the top / bottom
@@ -116,6 +116,7 @@ list, or below it in a narrow window.
 A `+` after a price means it includes a bundle discount you get because you own the bundle's other games; the preview names the bundle. Refresh the library (`l` in Library) after buying games to keep this right.
 
 Best Deal ranks by discount, how close the price is to its Steam low, and reviews.
+Reviews ranks by the share of positive reviews, trusting it less while there are few; games without reviews come last.
 Each row also shows the days left in the sale, positive reviews, early access (`EA`), whether there is a native
 Linux build, and the Steam Deck rating. Narrow windows hide some columns.
 

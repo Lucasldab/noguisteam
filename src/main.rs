@@ -575,7 +575,8 @@ fn handle_wishlist(
             app.wishlist_sort = match app.wishlist_sort {
                 WishlistSort::Deal     => WishlistSort::Discount,
                 WishlistSort::Discount => WishlistSort::Price,
-                WishlistSort::Price    => WishlistSort::Deal,
+                WishlistSort::Price    => WishlistSort::Reviews,
+                WishlistSort::Reviews  => WishlistSort::Deal,
             };
             app.sort_wishlist();
         }
